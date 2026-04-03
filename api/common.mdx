@@ -1,0 +1,413 @@
+---
+title: "Common Types"
+description: "Reference for shared types in flwr.common, including Context, Message, RecordDict, Array, Parameters, and the federated learning instruction/result types."
+---
+
+The `flwr.common` module provides shared data types used by both `flwr.client` and `flwr.server`.
+
+## Module exports (selected)
+
+```python
+from flwr.common import (
+    Array, ArrayRecord,
+    ConfigRecord, ConfigsRecord,
+    Context,
+    Error,
+    EvaluateIns, EvaluateRes,
+    FitIns, FitRes,
+    GetParametersIns, GetParametersRes,
+    GetPropertiesIns, GetPropertiesRes,
+    Message,
+    Metadata,
+    MetricRecord, MetricsRecord,
+    NDArray, NDArrays,
+    Parameters,
+    RecordDict, RecordSet,
+    Scalar,
+    Status, Code,
+)
+```
+
+---
+
+## Context
+
+`flwr.common.Context` holds per-run information for a node (server or client). It is passed to every `ClientApp` handler and to `server_fn`.
+
+```python
+@dataclass
+class Context:
+    run_id: int
+    node_id: int
+    node_config: UserConfig
+    state: RecordDict
+    run_config: UserConfig
+```
+
+<ResponseField name="run_id" type="int">
+  Unique identifier for the current federated learning run.
+</ResponseField>
+
+<ResponseField name="node_id" type="int">
+  Unique identifier for the node (SuperNode or server node).
+</ResponseField>
+
+<ResponseField name="node_config" type="UserConfig">
+  A `dict[str, str | int | float | bool]` configuration unique to this node. Persists across all runs this node participates in. Typically populated from `pyproject.toml` tool configuration.
+</ResponseField>
+
+<ResponseField name="state" type="RecordDict">
+  A `RecordDict` that stays local to this node. Can be used as a scratchpad or as cross-round memory (e.g., to carry optimizer state between rounds).
+</ResponseField>
+
+<ResponseField name="run_config" type="UserConfig">
+  A `dict[str, str | int | float | bool]` configuration for this specific run. Read values set in `pyproject.toml` or overridden via `flwr run --run-config`.
+</ResponseField>
+
+---
+
+## Message
+
+`flwr.common.Message` represents a message exchanged between `ClientApp` and `ServerApp`.
+
+### Constructors
+
+```python
+# Instruction message (sent by server to client)
+Message(
+    content: RecordDict,
+    dst_node_id: int,
+    message_type: str,
+    *,
+    ttl: float | None = None,
+    group_id: str | None = None,
+)
+
+# Reply message (sent in response to a received message)
+Message(content: RecordDict, *, reply_to: Message, ttl: float | None = None)
+
+# Error reply message
+Message(error: Error, *, reply_to: Message, ttl: float | None = None)
+```
+
+### Properties
+
+<ResponseField name="metadata" type="Metadata">
+  Message metadata including `run_id`, `message_id`, `src_node_id`, `dst_node_id`, `message_type`, `group_id`, `ttl`, and `created_at`.
+</ResponseField>
+
+<ResponseField name="content" type="RecordDict">
+  The message payload. Raises `ValueError` if the message carries an error instead of content. Check with `message.has_content()` first.
+</ResponseField>
+
+<ResponseField name="error" type="Error">
+  Error information if the message represents a failure. Raises `ValueError` if no error is set. Check with `message.has_error()` first.
+</ResponseField>
+
+### Methods
+
+```python
+message.has_content() -> bool
+message.has_error() -> bool
+```
+
+<Tip>
+  The default TTL is `DEFAULT_TTL = 43200` seconds (12 hours). Reply message TTL is automatically capped to the remaining TTL of the message being replied to.
+</Tip>
+
+---
+
+## Metadata
+
+`flwr.common.Metadata` holds routing and timing information for a `Message`.
+
+```python
+@dataclass
+class Metadata:
+    run_id: int
+    message_id: str
+    src_node_id: int
+    dst_node_id: int
+    reply_to_message_id: str
+    group_id: str
+    created_at: float
+    ttl: float
+    message_type: str
+    delivered_at: str
+```
+
+---
+
+## RecordDict
+
+`flwr.common.RecordDict` (also exported as `RecordSet` for backward compatibility) is the message payload container. It holds named records of three types.
+
+```python
+from flwr.common import RecordDict
+
+record_dict = RecordDict()
+record_dict["arrays"] = ArrayRecord({"weights": Array(ndarray=my_array)})
+record_dict["metrics"] = MetricRecord({"loss": 0.42})
+record_dict["config"] = ConfigRecord({"lr": 0.01, "epochs": 5})
+```
+
+`RecordSet` is an alias for `RecordDict` provided for backward compatibility.
+
+---
+
+## Array
+
+`flwr.common.Array` is a serializable container for array-like data (NumPy, PyTorch).
+
+```python
+@dataclass
+class Array:
+    dtype: str           # e.g. "float32"
+    shape: tuple[int, ...]
+    stype: str           # serialization type, e.g. "numpy.ndarray"
+    data: bytes          # serialized bytes
+```
+
+### Constructors
+
+```python
+# From NumPy ndarray
+Array(ndarray=my_ndarray)
+
+# From PyTorch tensor
+Array(torch_tensor=my_tensor)
+
+# Explicit
+Array(dtype="float32", shape=(10, 5), stype="numpy.ndarray", data=raw_bytes)
+```
+
+### Utility
+
+```python
+from flwr.common import array_from_numpy
+
+arr = array_from_numpy(my_ndarray)  # Convenience constructor
+```
+
+---
+
+## ArrayRecord
+
+`flwr.common.ArrayRecord` (also exported as `ParametersRecord` for backward compatibility) maps string keys to `Array` values.
+
+```python
+from flwr.common import ArrayRecord, Array
+import numpy as np
+
+record = ArrayRecord({
+    "layer_0": Array(ndarray=np.zeros((128, 64))),
+    "layer_1": Array(ndarray=np.zeros((64,))),
+})
+```
+
+---
+
+## MetricRecord
+
+`flwr.common.MetricRecord` maps string keys to numeric values (`int`, `float`, or lists thereof).
+
+```python
+MetricRecordValues = int | float | list[int] | list[float]
+
+record = MetricRecord({"loss": 0.35, "accuracy": 0.91})
+```
+
+`MetricsRecord` is an alias for `MetricRecord`.
+
+---
+
+## ConfigRecord
+
+`flwr.common.ConfigRecord` maps string keys to scalar configuration values.
+
+```python
+ConfigRecordValues = int | float | str | bytes | bool | list[int] | list[float] | list[str] | list[bytes] | list[bool]
+
+record = ConfigRecord({"lr": 0.01, "epochs": 5, "optimizer": "adam"})
+```
+
+`ConfigsRecord` is an alias for `ConfigRecord`.
+
+---
+
+## Parameters
+
+`flwr.common.Parameters` holds serialized model parameters (used in the legacy `Client` / `Strategy` interface).
+
+```python
+@dataclass
+class Parameters:
+    tensors: list[bytes]   # Serialized parameter tensors
+    tensor_type: str       # e.g. "numpy.ndarray"
+```
+
+### Conversion utilities
+
+```python
+from flwr.common import ndarrays_to_parameters, parameters_to_ndarrays
+
+parameters = ndarrays_to_parameters(ndarrays)  # list[ndarray] -> Parameters
+ndarrays = parameters_to_ndarrays(parameters)  # Parameters -> list[ndarray]
+```
+
+---
+
+## NDArray / NDArrays
+
+```python
+NDArray = numpy.typing.NDArray[Any]    # A single NumPy array
+NDArrays = list[NDArray]               # A list of NumPy arrays
+```
+
+---
+
+## Scalar
+
+```python
+Scalar = bool | bytes | float | int | str
+```
+
+Used in config dictionaries and metric dictionaries throughout the legacy `Client` API.
+
+---
+
+## Federated learning instruction / result types
+
+These dataclasses are used by the `Client` base class and `Strategy` implementations.
+
+### FitIns
+
+```python
+@dataclass
+class FitIns:
+    parameters: Parameters
+    config: dict[str, Scalar]
+```
+
+<ResponseField name="parameters" type="Parameters">
+  Global model parameters sent from the server to the client for training.
+</ResponseField>
+
+<ResponseField name="config" type="dict[str, Scalar]">
+  Training configuration (e.g., local epochs, batch size).
+</ResponseField>
+
+### FitRes
+
+```python
+@dataclass
+class FitRes:
+    status: Status
+    parameters: Parameters
+    num_examples: int
+    metrics: dict[str, Scalar]
+```
+
+<ResponseField name="status" type="Status">
+  Status code and message.
+</ResponseField>
+
+<ResponseField name="parameters" type="Parameters">
+  Updated model parameters after local training.
+</ResponseField>
+
+<ResponseField name="num_examples" type="int">
+  Number of training examples used.
+</ResponseField>
+
+<ResponseField name="metrics" type="dict[str, Scalar]">
+  Custom metrics reported to the server.
+</ResponseField>
+
+### EvaluateIns
+
+```python
+@dataclass
+class EvaluateIns:
+    parameters: Parameters
+    config: dict[str, Scalar]
+```
+
+### EvaluateRes
+
+```python
+@dataclass
+class EvaluateRes:
+    status: Status
+    loss: float
+    num_examples: int
+    metrics: dict[str, Scalar]
+```
+
+### GetParametersIns / GetParametersRes
+
+```python
+@dataclass
+class GetParametersIns:
+    config: Config   # dict[str, Scalar]
+
+@dataclass
+class GetParametersRes:
+    status: Status
+    parameters: Parameters
+```
+
+### GetPropertiesIns / GetPropertiesRes
+
+```python
+@dataclass
+class GetPropertiesIns:
+    config: Config
+
+@dataclass
+class GetPropertiesRes:
+    status: Status
+    properties: Properties   # dict[str, Scalar]
+```
+
+---
+
+## Status and Code
+
+```python
+class Code(Enum):
+    OK = 0
+    GET_PROPERTIES_NOT_IMPLEMENTED = 1
+    GET_PARAMETERS_NOT_IMPLEMENTED = 2
+    FIT_NOT_IMPLEMENTED = 3
+    EVALUATE_NOT_IMPLEMENTED = 4
+
+@dataclass
+class Status:
+    code: Code
+    message: str
+```
+
+---
+
+## Error
+
+`flwr.common.Error` captures error information in a reply `Message`.
+
+```python
+from flwr.common import Error
+
+error = Error(code=0, reason="Something went wrong")
+reply = Message(error, reply_to=received_message)
+```
+
+---
+
+## Type aliases
+
+```python
+Config = dict[str, Scalar]
+Properties = dict[str, Scalar]
+Metrics = dict[str, Scalar]
+MetricsAggregationFn = Callable[[list[tuple[int, Metrics]]], Metrics]
+```

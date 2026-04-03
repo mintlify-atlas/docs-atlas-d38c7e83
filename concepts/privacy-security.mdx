@@ -1,0 +1,316 @@
+---
+title: "Privacy & Security"
+description: "Differential privacy, secure aggregation, TLS encryption, and SuperNode authentication in Flower."
+---
+
+Flower provides multiple complementary mechanisms to protect the federation against data leakage, eavesdropping, and unauthorized access. These mechanisms operate at different layers of the stack and can be combined.
+
+## Differential privacy
+
+Federated learning reduces data exposure by keeping raw data local, but model updates can still leak information about training data through membership inference, gradient inversion, or property inference attacks. Differential privacy (DP) provides a formal, mathematical bound on how much any single client's data can influence the output of an analysis.
+
+### What differential privacy guarantees
+
+A randomized mechanism M provides **(ε, δ)-differential privacy** if for any two neighboring datasets D₁ and D₂ that differ in exactly one record, and for all possible outputs S:
+
+```
+P[M(D₁) ∈ S] ≤ exp(ε) × P[M(D₂) ∈ S] + δ
+```
+
+- **ε (epsilon)** is the privacy budget. Lower values mean stronger privacy but generally lower utility.
+- **δ (delta)** is a small probability that the bound does not hold.
+
+In federated learning, Flower's DP implementation achieves this by:
+
+1. **Clipping** each client's model update so that no single client's update can dominate the aggregated result (bounding sensitivity).
+2. **Adding Gaussian noise** to the aggregated parameters scaled to the clipping norm and the number of sampled clients.
+
+### Central vs local differential privacy
+
+<Tabs>
+  <Tab title="Central DP (server-side)">
+    The server is responsible for applying DP. After clients send their updates, the server clips and adds noise to the aggregated model. The server must be trusted not to inspect individual client updates before aggregation.
+
+    **When to use:** When the server is operated by a trusted party and you want to protect against downstream leakage of the published model.
+
+    The amount of noise added follows:
+
+    ```
+    σ = (noise_multiplier × clipping_norm) / num_sampled_clients
+    ```
+
+    where noise is sampled from N(0, σ²) and added to each parameter of the aggregated model.
+  </Tab>
+  <Tab title="Local DP (client-side)">
+    Each client is responsible for applying DP before sending any update to the server. This removes the need to trust the server, but requires more noise to achieve the same privacy level, which typically reduces model accuracy.
+
+    **When to use:** When the server cannot be fully trusted and clients must protect their data even from the aggregator.
+
+    Flower supports local DP via client-side clipping modifiers (`fixedclipping_mod`, `adaptiveclipping_mod`) combined with server-side DP wrappers that add noise after aggregation.
+  </Tab>
+</Tabs>
+
+### DP strategy wrappers
+
+Flower implements DP as **strategy wrappers** — classes that wrap any existing strategy and add DP behavior in `aggregate_fit`. This means you can add DP to any strategy without modifying it.
+
+All four wrappers are in `flwr.server.strategy`:
+
+<AccordionGroup>
+  <Accordion title="DifferentialPrivacyServerSideFixedClipping">
+    Clips client updates on the **server side** using a **fixed** clipping norm, then adds Gaussian noise.
+
+    ```python
+    from flwr.server.strategy import FedAvg, DifferentialPrivacyServerSideFixedClipping
+
+    strategy = FedAvg(...)
+
+    dp_strategy = DifferentialPrivacyServerSideFixedClipping(
+        strategy=strategy,
+        noise_multiplier=1.0,    # σ multiplier; ≥1.0 recommended for strong privacy
+        clipping_norm=0.1,       # L2 norm threshold for clipping updates
+        num_sampled_clients=10,  # must match the number of clients sampled per round
+    )
+    ```
+
+    No changes to the `ClientApp` are required.
+  </Accordion>
+  <Accordion title="DifferentialPrivacyServerSideAdaptiveClipping">
+    Clips client updates on the **server side** using an **adaptive** clipping norm that adjusts each round to target a specified quantile of the update norm distribution ([Andrew et al., 2021](https://arxiv.org/abs/1905.03871)).
+
+    ```python
+    from flwr.server.strategy import FedAvg, DifferentialPrivacyServerSideAdaptiveClipping
+
+    strategy = FedAvg(...)
+
+    dp_strategy = DifferentialPrivacyServerSideAdaptiveClipping(
+        strategy=strategy,
+        noise_multiplier=1.0,
+        num_sampled_clients=10,
+        initial_clipping_norm=0.1,       # Andrew et al. recommend 0.1
+        target_clipped_quantile=0.5,     # fraction of updates that should be clipped
+        clip_norm_lr=0.2,                # learning rate for clipping norm; recommend 0.2
+    )
+    ```
+
+    No changes to the `ClientApp` are required.
+  </Accordion>
+  <Accordion title="DifferentialPrivacyClientSideFixedClipping">
+    Clipping happens on the **client side** (using the `fixedclipping_mod` modifier); the server adds Gaussian noise after aggregation.
+
+    **Server:**
+    ```python
+    from flwr.server.strategy import FedAvg, DifferentialPrivacyClientSideFixedClipping
+
+    dp_strategy = DifferentialPrivacyClientSideFixedClipping(
+        strategy=FedAvg(...),
+        noise_multiplier=1.0,
+        clipping_norm=0.1,
+        num_sampled_clients=10,
+    )
+    ```
+
+    **Client:** add `fixedclipping_mod` to the `ClientApp`:
+    ```python
+    from flwr.client import ClientApp
+    from flwr.client.mod import fixedclipping_mod
+
+    app = ClientApp(client_fn=client_fn, mods=[fixedclipping_mod])
+    ```
+  </Accordion>
+  <Accordion title="DifferentialPrivacyClientSideAdaptiveClipping">
+    Adaptive clipping happens on the **client side** (using the `adaptiveclipping_mod` modifier); the server updates the clipping norm and adds Gaussian noise.
+
+    **Server:**
+    ```python
+    from flwr.server.strategy import FedAvg, DifferentialPrivacyClientSideAdaptiveClipping
+
+    dp_strategy = DifferentialPrivacyClientSideAdaptiveClipping(
+        strategy=FedAvg(...),
+        noise_multiplier=1.0,
+        num_sampled_clients=10,
+        initial_clipping_norm=0.1,
+        target_clipped_quantile=0.5,
+        clip_norm_lr=0.2,
+    )
+    ```
+
+    **Client:** add `adaptiveclipping_mod` to the `ClientApp`:
+    ```python
+    from flwr.client import ClientApp
+    from flwr.client.mod import adaptiveclipping_mod
+
+    app = ClientApp(client_fn=client_fn, mods=[adaptiveclipping_mod])
+    ```
+  </Accordion>
+</AccordionGroup>
+
+<Warning>
+Setting `num_sampled_clients` to a value that does not match the actual number of clients sampled by the underlying strategy will produce incorrect noise levels and invalid privacy guarantees. Flower logs a warning if the result count differs from `num_sampled_clients` during `aggregate_fit`.
+</Warning>
+
+## Secure aggregation
+
+Even with differential privacy, the server still sees individual client updates before aggregation. **Secure aggregation** protocols use cryptographic techniques so the server can only learn the sum (or weighted average) of all client updates—not any individual contribution.
+
+### SecAgg and SecAgg+
+
+Flower implements the `SecAgg` and `SecAgg+` protocols ([Bonawitz et al., 2017](https://arxiv.org/abs/1611.04482)). The protocols work in four stages:
+
+<Steps>
+  <Step title="Setup">
+    The `SecAggPlusWorkflow` in the `ServerApp` sends `SecAgg+` configuration to each participating `ClientApp`. Each client generates and returns its public key.
+  </Step>
+  <Step title="Share keys">
+    The server broadcasts all public keys to all clients. Each client encrypts secret key shares using the public keys of other clients and sends the encrypted shares to the server.
+  </Step>
+  <Step title="Collect masked vectors">
+    Each client uses the received key shares to compute a mask, adds the mask to its model update (masking the update), and sends the masked parameters to the server. The server cannot read the individual updates.
+  </Step>
+  <Step title="Unmask">
+    The server requests private key shares from surviving clients and uses them to compute and cancel all masks. The result is the sum of all unmasked updates. Individual contributions remain hidden.
+  </Step>
+</Steps>
+
+To use `SecAgg+`:
+
+**ServerApp:**
+```python
+from flwr.server.workflow import SecAggPlusWorkflow
+
+# Use SecAggPlusWorkflow inside your ServerApp
+workflow = SecAggPlusWorkflow(num_shares=3, reconstruction_threshold=2)
+```
+
+**ClientApp:**
+```python
+from flwr.client import ClientApp
+from flwr.client.mod import secaggplus_mod
+
+app = ClientApp(client_fn=client_fn, mods=[secaggplus_mod])
+```
+
+<Note>
+`SecAgg` is a special case of `SecAgg+`. Use `SecAggWorkflow` and `secagg_mod` for the simpler variant.
+</Note>
+
+## TLS encryption
+
+All communication between `SuperLink` and `SuperNode`s, and between users and `SuperLink`, can be encrypted using **Transport Layer Security (TLS)**. TLS ensures that data in transit cannot be read or tampered with by network observers.
+
+<Steps>
+  <Step title="Generate certificates">
+    Generate a CA certificate, a server certificate, and corresponding private keys. For development, use the helper script in the `supernode-authentication` example:
+
+    ```bash
+    python generate_creds.py
+    ```
+
+    This creates a `certificates/` directory. Copy it into your app directory.
+  </Step>
+  <Step title="Launch SuperLink with TLS">
+    ```bash
+    flower-superlink \
+      --ssl-certfile certificates/server.pem \
+      --ssl-keyfile certificates/server.key \
+      --ssl-ca-certfile certificates/ca.pem
+    ```
+  </Step>
+  <Step title="Connect SuperNodes with TLS">
+    ```bash
+    flower-supernode \
+      --superlink 127.0.0.1:9092 \
+      --ssl-rootcert certificates/ca.pem
+    ```
+  </Step>
+  <Step title="Submit runs with TLS">
+    ```bash
+    flwr run . \
+      --superlink 127.0.0.1:9093 \
+      --ssl-rootcert certificates/ca.pem
+    ```
+  </Step>
+</Steps>
+
+<Warning>
+Use `--insecure` only during local development. Never deploy a production federation without TLS.
+</Warning>
+
+## SuperNode authentication
+
+TLS encrypts the connection but does not by itself restrict which nodes can connect to a `SuperLink`. Flower provides two modes for authenticating `SuperNode`s:
+
+### Automatic authentication (default)
+
+The `SuperLink` verifies a timestamp-based signature in each request from `SuperNode`s. This confirms the identity of connecting nodes and prevents replay attacks. Any `SuperNode` is allowed to connect.
+
+No configuration is required. This mode is active whenever TLS is enabled.
+
+### CLI-managed authentication
+
+The `SuperLink` maintains a whitelist of trusted `SuperNode` EC public keys. Only `SuperNode`s whose public keys are registered in the whitelist are permitted to connect.
+
+<Steps>
+  <Step title="Generate EC key pairs for each SuperNode">
+    ```bash
+    # On each SuperNode machine
+    flwr supernode generate-keys
+    ```
+    This creates `ec_public.pem` and `ec_private.pem` in the current directory.
+  </Step>
+  <Step title="Start SuperLink with auth enabled">
+    ```bash
+    flower-superlink \
+      --ssl-certfile certificates/server.pem \
+      --ssl-keyfile certificates/server.key \
+      --ssl-ca-certfile certificates/ca.pem \
+      --enable-supernode-auth
+    ```
+  </Step>
+  <Step title="Register SuperNode public keys">
+    ```bash
+    flwr supernode register ec_public.pem \
+      --superlink 127.0.0.1:9093 \
+      --ssl-rootcert certificates/ca.pem
+    ```
+  </Step>
+  <Step title="Start SuperNode with its key pair">
+    ```bash
+    flower-supernode \
+      --superlink 127.0.0.1:9092 \
+      --ssl-rootcert certificates/ca.pem \
+      --auth-supernode-private-key ec_private.pem \
+      --auth-supernode-public-key ec_public.pem
+    ```
+  </Step>
+</Steps>
+
+The authentication mechanism works as follows: the `SuperNode` signs a timestamp with its EC private key and sends the signature with each request. The `SuperLink` verifies the signature against the registered public key and checks that the timestamp is recent to prevent replay attacks.
+
+<Note>
+CLI-managed authentication requires TLS to be enabled. It cannot be used with `--insecure`.
+</Note>
+
+## Security layers summary
+
+| Layer | Mechanism | What it protects |
+|-------|-----------|-----------------|
+| Transport | TLS | Encrypts all network traffic between nodes |
+| Identity | SuperNode authentication | Prevents unauthorized nodes from joining |
+| Aggregation | Secure aggregation (SecAgg/SecAgg+) | Hides individual client updates from the server |
+| Model updates | Differential privacy (DP wrappers) | Limits information leakage from the published model |
+
+<CardGroup cols={2}>
+  <Card title="TLS & Authentication" icon="lock" href="/deployment/tls-authentication">
+    Step-by-step guide to setting up TLS and SuperNode authentication.
+  </Card>
+  <Card title="Client Middleware (Mods)" icon="key" href="/guides/mods">
+    How to use built-in mods like fixedclipping_mod and secaggplus_mod.
+  </Card>
+  <Card title="Using Strategies" icon="shield" href="/guides/strategies">
+    How to apply DP wrappers to your federated learning strategy.
+  </Card>
+  <Card title="Deployment" icon="server" href="/deployment/local">
+    Set up and run a Flower federation locally or in production.
+  </Card>
+</CardGroup>

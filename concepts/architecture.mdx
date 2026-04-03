@@ -1,0 +1,112 @@
+---
+title: "Architecture"
+description: "How a deployed Flower federated learning system is structured, including SuperLink, SuperNode, SuperExec, ServerApp, and ClientApp."
+---
+
+In federated learning there is typically one server and a number of clients connected to it. This is often called a **federation**. The server coordinates training; each client receives tasks, executes them on local data, and returns results. Flower models this as a hub-and-spoke topology.
+
+```
+                    ┌─────────────┐
+                    │  SuperLink  │  ← hub
+                    └──────┬──────┘
+           ┌───────────────┼───────────────┐
+           │               │               │
+    ┌──────▼──────┐ ┌──────▼──────┐ ┌─────▼───────┐
+    │  SuperNode  │ │  SuperNode  │ │  SuperNode  │  ← spokes
+    └─────────────┘ └─────────────┘ └─────────────┘
+```
+
+## Components
+
+Both the server and client sides are split into two parts: a **long-lived** process that handles network communication, and a **short-lived** app process that executes project-specific logic. This separation lets a single federation run multiple projects simultaneously.
+
+### Server side
+
+| Component | Lifetime | Role |
+|-----------|----------|------|
+| `SuperLink` | Long-lived | Forwards task instructions to SuperNodes and collects results |
+| `SuperExec` | Long-lived | Schedules and manages `ServerApp` processes on behalf of `SuperLink`; started automatically by `SuperLink` by default |
+| `ServerApp` | Short-lived | Project-specific code: client selection, configuration, aggregation |
+
+### Client side
+
+| Component | Lifetime | Role |
+|-----------|----------|------|
+| `SuperNode` | Long-lived | Connects to `SuperLink`, requests tasks, and returns results |
+| `SuperExec` | Long-lived | Schedules and manages `ClientApp` processes on behalf of `SuperNode`; started automatically by `SuperNode` by default |
+| `ClientApp` | Short-lived | Project-specific code: local model training, evaluation, pre- and post-processing |
+
+<Note>
+When building a Flower app you implement `ServerApp` and `ClientApp`. All network communication between server and clients is handled transparently by `SuperLink` and `SuperNode`.
+</Note>
+
+## How the components interact
+
+<Steps>
+  <Step title="SuperLink starts">
+    The `SuperLink` process (and its `SuperExec`) start and listen for incoming connections from `SuperNode`s and for run requests from users via the `flwr` CLI.
+  </Step>
+  <Step title="SuperNodes connect">
+    Each `SuperNode` (and its `SuperExec`) starts and registers with the `SuperLink`. SuperNodes remain connected and poll for tasks.
+  </Step>
+  <Step title="User submits a run">
+    A user runs `flwr run` to submit a Flower app. `SuperExec` on the server side launches the corresponding `ServerApp`.
+  </Step>
+  <Step title="ServerApp selects clients">
+    The `ServerApp` (via its strategy) calls `configure_fit`, which uses the `Grid` object to select a subset of connected `SuperNode`s for the round.
+  </Step>
+  <Step title="Tasks are dispatched">
+    `SuperLink` forwards training messages to the selected `SuperNode`s. Each `SuperNode` launches a `ClientApp` via its local `SuperExec`.
+  </Step>
+  <Step title="ClientApps train">
+    Each `ClientApp` executes its `@app.train()` callback on local data and returns updates to the `SuperNode`, which forwards them to the `SuperLink`.
+  </Step>
+  <Step title="ServerApp aggregates">
+    The `ServerApp` calls `aggregate_train` to aggregate the received updates into a new global model. The round repeats for the configured number of rounds.
+  </Step>
+</Steps>
+
+## Multi-run (multi-tenancy)
+
+A single long-running `SuperLink` and a pool of `SuperNode`s can host multiple independent Flower app projects at the same time. Each run has its own `ServerApp` and `ClientApp` pair. A `SuperNode` only runs a `ClientApp` if it is selected to participate in that specific run, so different projects can operate on different subsets of clients concurrently.
+
+## CLI entry points
+
+| Command | Component launched |
+|---------|--------------------|
+| `flower-superlink` | `SuperLink` (includes `SuperExec`) |
+| `flower-supernode` | `SuperNode` (includes `SuperExec`) |
+| `flwr-serverapp` | `ServerApp` (standalone, advanced usage) |
+| `flwr-clientapp` | `ClientApp` (standalone, advanced usage) |
+| `flwr run` | Submits a run to a running `SuperLink` |
+
+## Deployment Engine vs Simulation Engine
+
+Flower provides two runtimes for running federated learning workloads.
+
+<Tabs>
+  <Tab title="Deployment Engine">
+    The **Deployment Engine** is the production runtime. It uses real network connections between `SuperLink` and `SuperNode`s, supports TLS encryption, and is designed for federations where clients run on separate machines or organizations.
+
+    Launch with:
+    ```bash
+    flower-superlink --insecure  # development (no TLS)
+    flower-supernode --insecure --superlink 127.0.0.1:9092
+    flwr run .
+    ```
+  </Tab>
+  <Tab title="Simulation Engine">
+    The **Simulation Engine** runs the entire federation in a single process using simulated clients. It is designed for research and prototyping where real distributed infrastructure is not required.
+
+    Launch with:
+    ```bash
+    flwr run . --run-config num-server-rounds=5
+    ```
+
+    The simulation backend is selected automatically when no `SuperLink` address is configured, or by setting `backend.name = "ray"` in `pyproject.toml`.
+  </Tab>
+</Tabs>
+
+<Tip>
+Start with the Simulation Engine during development, then switch to the Deployment Engine when you are ready to test with real data on real hardware.
+</Tip>

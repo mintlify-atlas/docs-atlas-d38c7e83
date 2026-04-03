@@ -1,0 +1,389 @@
+---
+title: "Federated Learning with PyTorch"
+description: "Train a CNN on CIFAR-10 across multiple clients using Flower and PyTorch, with FedAvg for model aggregation."
+---
+
+This example walks through a complete federated learning setup using PyTorch and Flower. Ten simulated clients each hold a partition of the CIFAR-10 dataset and train a shared CNN model locally. After each round the server aggregates client updates using FedAvg, producing an improved global model.
+
+The source code lives in [`examples/quickstart-pytorch`](https://github.com/flwrlabs/flower/tree/main/examples/quickstart-pytorch) in the Flower GitHub repository.
+
+## Project structure
+
+```
+quickstart-pytorch/
+├── pytorchexample/
+│   ├── __init__.py
+│   ├── client_app.py   # ClientApp with train and evaluate handlers
+│   ├── server_app.py   # ServerApp running FedAvg
+│   └── task.py         # Model definition, data loading, train/test functions
+├── pyproject.toml      # Dependencies and Flower app configuration
+└── README.md
+```
+
+## Get started
+
+<Steps>
+  <Step title="Install Flower">
+    Create a virtual environment, then install Flower with simulation support:
+
+    ```bash
+    pip install flwr[simulation]
+    ```
+  </Step>
+
+  <Step title="Bootstrap the project">
+    Use `flwr new` to download the quickstart template:
+
+    ```bash
+    flwr new @flwrlabs/quickstart-pytorch
+    ```
+
+    This creates a `quickstart-pytorch/` directory with all the files described above.
+  </Step>
+
+  <Step title="Install project dependencies">
+    ```bash
+    pip install -e .
+    ```
+  </Step>
+
+  <Step title="Run the federation">
+    ```bash
+    flwr run . --stream
+    ```
+
+    You should see output like this as the three rounds progress:
+
+    ```
+    INFO :      Starting FedAvg strategy:
+    INFO :          ├── Number of rounds: 3
+    INFO :      [ROUND 1/3]
+    INFO :      configure_train: Sampled 5 nodes (out of 10)
+    INFO :      aggregate_train: Received 5 results and 0 failures
+    INFO :          └──> Aggregated MetricRecord: {'train_loss': 2.149280}
+    INFO :      configure_evaluate: Sampled 10 nodes (out of 10)
+    INFO :      aggregate_evaluate: Received 10 results and 0 failures
+    INFO :          └──> Aggregated MetricRecord: {'eval_loss': 2.31319, 'eval_acc': 0.10004}
+    ...
+    Saving final model to disk...
+    ```
+
+    To override config values at runtime:
+
+    ```bash
+    flwr run . --run-config "num-server-rounds=5 local-epochs=3"
+    ```
+  </Step>
+</Steps>
+
+## Code walkthrough
+
+### The model and data (`task.py`)
+
+The model is a simple CNN adapted from the [PyTorch 60-minute blitz](https://pytorch.org/tutorials/beginner/blitz/cifar10_tutorial.html). It takes 32×32 RGB images and outputs logits for 10 CIFAR-10 classes.
+
+```python task.py
+class Net(nn.Module):
+    """Model (simple CNN adapted from 'PyTorch: A 60 Minute Blitz')"""
+
+    def __init__(self):
+        super(Net, self).__init__()
+        self.conv1 = nn.Conv2d(3, 6, 5)
+        self.pool = nn.MaxPool2d(2, 2)
+        self.conv2 = nn.Conv2d(6, 16, 5)
+        self.fc1 = nn.Linear(16 * 5 * 5, 120)
+        self.fc2 = nn.Linear(120, 84)
+        self.fc3 = nn.Linear(84, 10)
+
+    def forward(self, x):
+        x = self.pool(F.relu(self.conv1(x)))
+        x = self.pool(F.relu(self.conv2(x)))
+        x = x.view(-1, 16 * 5 * 5)
+        x = F.relu(self.fc1(x))
+        x = F.relu(self.fc2(x))
+        return self.fc3(x)
+```
+
+Data is loaded using [Flower Datasets](https://flower.ai/docs/datasets/), which partitions CIFAR-10 into `num_partitions` IID slices. Each client only ever sees its own partition.
+
+```python task.py
+fds = None  # Cache FederatedDataset
+
+pytorch_transforms = Compose([ToTensor(), Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
+
+
+def apply_transforms(batch):
+    """Apply transforms to the partition from FederatedDataset."""
+    batch["img"] = [pytorch_transforms(img) for img in batch["img"]]
+    return batch
+
+
+def load_data(partition_id: int, num_partitions: int, batch_size: int):
+    """Load partition CIFAR10 data."""
+    # Only initialize `FederatedDataset` once
+    global fds
+    if fds is None:
+        partitioner = IidPartitioner(num_partitions=num_partitions)
+        fds = FederatedDataset(
+            dataset="uoft-cs/cifar10",
+            partitioners={"train": partitioner},
+        )
+    partition = fds.load_partition(partition_id)
+    # Divide data on each node: 80% train, 20% test
+    partition_train_test = partition.train_test_split(test_size=0.2, seed=42)
+    # Construct dataloaders
+    partition_train_test = partition_train_test.with_transform(apply_transforms)
+    trainloader = DataLoader(
+        partition_train_test["train"], batch_size=batch_size, shuffle=True
+    )
+    testloader = DataLoader(partition_train_test["test"], batch_size=batch_size)
+    return trainloader, testloader
+```
+
+The `train` and `test` functions in `task.py` are plain PyTorch — they have no Flower-specific code, which keeps them reusable and easy to test in isolation.
+
+```python task.py
+def train(net, trainloader, epochs, lr, device):
+    """Train the model on the training set."""
+    net.to(device)  # move model to GPU if available
+    criterion = torch.nn.CrossEntropyLoss().to(device)
+    optimizer = torch.optim.SGD(net.parameters(), lr=lr, momentum=0.9)
+    net.train()
+    running_loss = 0.0
+    for _ in range(epochs):
+        for batch in trainloader:
+            images = batch["img"].to(device)
+            labels = batch["label"].to(device)
+            optimizer.zero_grad()
+            loss = criterion(net(images), labels)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item()
+    avg_trainloss = running_loss / (epochs * len(trainloader))
+    return avg_trainloss
+
+
+def test(net, testloader, device):
+    """Validate the model on the test set."""
+    net.to(device)
+    criterion = torch.nn.CrossEntropyLoss()
+    correct, loss = 0, 0.0
+    with torch.no_grad():
+        for batch in testloader:
+            images = batch["img"].to(device)
+            labels = batch["label"].to(device)
+            outputs = net(images)
+            loss += criterion(outputs, labels).item()
+            correct += (torch.max(outputs.data, 1)[1] == labels).sum().item()
+    accuracy = correct / len(testloader.dataset)
+    loss = loss / len(testloader)
+    return loss, accuracy
+```
+
+### The ClientApp (`client_app.py`)
+
+The `ClientApp` defines how each participating node trains and evaluates the global model. The two key Flower-specific operations are:
+
+- **Receiving** model weights: `msg.content["arrays"].to_torch_state_dict()` converts the `ArrayRecord` sent by the server into a PyTorch `state_dict`.
+- **Sending** model weights: `ArrayRecord(model.state_dict())` packs the updated `state_dict` back into an `ArrayRecord` for transmission.
+
+```python client_app.py
+import torch
+from flwr.app import ArrayRecord, Context, Message, MetricRecord, RecordDict
+from flwr.clientapp import ClientApp
+
+from pytorchexample.task import Net, load_data
+from pytorchexample.task import test as test_fn
+from pytorchexample.task import train as train_fn
+
+# Flower ClientApp
+app = ClientApp()
+
+
+@app.train()
+def train(msg: Message, context: Context):
+    """Train the model on local data."""
+
+    # Load the model and initialize it with the received weights
+    model = Net()
+    model.load_state_dict(msg.content["arrays"].to_torch_state_dict())
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+
+    # Load the data
+    partition_id = context.node_config["partition-id"]
+    num_partitions = context.node_config["num-partitions"]
+    batch_size = context.run_config["batch-size"]
+    trainloader, _ = load_data(partition_id, num_partitions, batch_size)
+
+    # Call the training function
+    train_loss = train_fn(
+        model,
+        trainloader,
+        context.run_config["local-epochs"],
+        msg.content["config"]["lr"],
+        device,
+    )
+
+    # Construct and return reply Message
+    model_record = ArrayRecord(model.state_dict())
+    metrics = {
+        "train_loss": train_loss,
+        "num-examples": len(trainloader.dataset),
+    }
+    metric_record = MetricRecord(metrics)
+    content = RecordDict({"arrays": model_record, "metrics": metric_record})
+    return Message(content=content, reply_to=msg)
+
+
+@app.evaluate()
+def evaluate(msg: Message, context: Context):
+    """Evaluate the model on local data."""
+
+    # Load the model and initialize it with the received weights
+    model = Net()
+    model.load_state_dict(msg.content["arrays"].to_torch_state_dict())
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+
+    # Load the data
+    partition_id = context.node_config["partition-id"]
+    num_partitions = context.node_config["num-partitions"]
+    batch_size = context.run_config["batch-size"]
+    _, valloader = load_data(partition_id, num_partitions, batch_size)
+
+    # Call the evaluation function
+    eval_loss, eval_acc = test_fn(
+        model,
+        valloader,
+        device,
+    )
+
+    # Construct and return reply Message
+    metrics = {
+        "eval_loss": eval_loss,
+        "eval_acc": eval_acc,
+        "num-examples": len(valloader.dataset),
+    }
+    metric_record = MetricRecord(metrics)
+    content = RecordDict({"metrics": metric_record})
+    return Message(content=content, reply_to=msg)
+```
+
+<Note>
+`context.node_config["partition-id"]` identifies which data slice this client owns. `context.run_config` carries hyperparameters defined in `pyproject.toml` and optionally overridden with `--run-config` at runtime.
+</Note>
+
+### The ServerApp (`server_app.py`)
+
+The server initializes the global model, configures the `FedAvg` strategy, and runs the federation. After all rounds complete, it evaluates the global model on a centralized held-out test set and saves the final weights to disk.
+
+```python server_app.py
+import torch
+from flwr.app import ArrayRecord, ConfigRecord, Context, MetricRecord
+from flwr.serverapp import Grid, ServerApp
+from flwr.serverapp.strategy import FedAvg
+
+from pytorchexample.task import Net, load_centralized_dataset, test
+
+# Create ServerApp
+app = ServerApp()
+
+
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    """Main entry point for the ServerApp."""
+
+    # Read run config
+    fraction_evaluate: float = context.run_config["fraction-evaluate"]
+    num_rounds: int = context.run_config["num-server-rounds"]
+    lr: float = context.run_config["learning-rate"]
+
+    # Load global model
+    global_model = Net()
+    arrays = ArrayRecord(global_model.state_dict())
+
+    # Initialize FedAvg strategy
+    strategy = FedAvg(fraction_evaluate=fraction_evaluate)
+
+    # Start strategy, run FedAvg for `num_rounds`
+    result = strategy.start(
+        grid=grid,
+        initial_arrays=arrays,
+        train_config=ConfigRecord({"lr": lr}),
+        num_rounds=num_rounds,
+        evaluate_fn=global_evaluate,
+    )
+
+    # Save final model to disk
+    print("\nSaving final model to disk...")
+    state_dict = result.arrays.to_torch_state_dict()
+    torch.save(state_dict, "final_model.pt")
+
+
+def global_evaluate(server_round: int, arrays: ArrayRecord) -> MetricRecord:
+    """Evaluate model on central data."""
+
+    # Load the model and initialize it with the received weights
+    model = Net()
+    model.load_state_dict(arrays.to_torch_state_dict())
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+
+    # Load entire test set
+    test_dataloader = load_centralized_dataset()
+
+    # Evaluate the global model on the test set
+    test_loss, test_acc = test(model, test_dataloader, device)
+
+    # Return the evaluation metrics
+    return MetricRecord({"accuracy": test_acc, "loss": test_loss})
+```
+
+`strategy.start()` returns a `Result` object that holds the final `ArrayRecord` (global model weights) and aggregated `MetricRecord`s from training and evaluation. Calling `result.arrays.to_torch_state_dict()` converts the final weights back into a PyTorch `state_dict` ready for `torch.save`.
+
+### Configuration (`pyproject.toml`)
+
+All hyperparameters live in `pyproject.toml` under `[tool.flwr.app.config]`. The `[tool.flwr.app.components]` section tells Flower which Python objects to use as the `ServerApp` and `ClientApp`.
+
+```toml pyproject.toml
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quickstart-pytorch"
+version = "1.0.1"
+description = "Federated Learning with PyTorch and Flower (Quickstart Example)"
+license = "Apache-2.0"
+dependencies = [
+    "flwr[simulation]>=1.28.0",
+    "flwr-datasets[vision]>=0.6.0",
+    "torch==2.8.0",
+    "torchvision==0.23.0",
+]
+
+[tool.flwr.app]
+publisher = "flwrlabs"
+
+[tool.flwr.app.components]
+serverapp = "pytorchexample.server_app:app"
+clientapp = "pytorchexample.client_app:app"
+
+[tool.flwr.app.config]
+num-server-rounds = 3
+fraction-evaluate = 0.5
+local-epochs = 1
+learning-rate = 0.1
+batch-size = 32
+```
+
+<Tip>
+Change `num-server-rounds`, `local-epochs`, or `learning-rate` directly in `pyproject.toml`, or pass `--run-config` to `flwr run` to override values without editing the file.
+</Tip>
+
+## Next steps
+
+- Swap the `IidPartitioner` for a non-IID partitioner such as `DirichletPartitioner` to simulate more realistic data heterogeneity.
+- Replace `FedAvg` with another built-in strategy such as `FedProx` or `FedAdam`.
+- See the [advanced-pytorch](https://github.com/flwrlabs/flower/tree/main/examples/advanced-pytorch) example for custom strategies and metrics aggregation.

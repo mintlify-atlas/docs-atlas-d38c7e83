@@ -1,80 +1,289 @@
 ---
 title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+description: "Run a federated learning system with PyTorch and Flower in under five minutes."
 ---
 
-## Get started in three steps
+This guide walks you through running a real federated learning system using PyTorch. You will train a CNN on CIFAR-10 distributed across multiple simulated clients — all on your local machine.
 
-Get your documentation site running locally and make your first customization.
+<Note>
+This example uses the Flower Simulation Engine, which runs all clients in a single process. No separate client processes or network setup is required for local development.
+</Note>
 
-### Step 1: Set up your local environment
+<Steps>
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+<Step title="Install Flower">
 
-### Step 2: Deploy your changes
+Install `flwr` with the `simulation` extra, which includes the Ray-based simulation runtime:
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+```bash
+pip install "flwr[simulation]"
+```
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+Verify the installation:
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+```bash
+flwr --version
+```
 
-### Step 3: Go live
+You should see output like `Flower version: 1.29.0`.
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+</Step>
+
+<Step title="Fetch the quickstart app">
+
+Use the `flwr new` command to download the official PyTorch quickstart app:
+
+```bash
+flwr new @flwrlabs/quickstart-pytorch
+```
+
+This creates a `quickstart-pytorch` directory with the following structure:
+
+```
+quickstart-pytorch/
+├── pytorchexample/
+│   ├── __init__.py
+│   ├── client_app.py   # ClientApp: train and evaluate on local data
+│   ├── server_app.py   # ServerApp: coordinate rounds with FedAvg
+│   └── task.py         # Model definition, training, data loading
+├── pyproject.toml      # Dependencies and Flower app configuration
+└── README.md
+```
+
+</Step>
+
+<Step title="Install project dependencies">
+
+Navigate into the project directory and install the dependencies:
+
+```bash
+cd quickstart-pytorch
+pip install -e .
+```
+
+This installs `flwr[simulation]`, `flwr-datasets[vision]`, `torch`, and `torchvision`, and makes the `pytorchexample` package importable.
+
+</Step>
+
+<Step title="Understand the model and data loading">
+
+`task.py` defines the CNN model and data loading. The model is a small convolutional network adapted from the PyTorch 60-minute blitz:
+
+```python task.py
+class Net(nn.Module):
+    """Model (simple CNN adapted from 'PyTorch: A 60 Minute Blitz')"""
+
+    def __init__(self):
+        super(Net, self).__init__()
+        self.conv1 = nn.Conv2d(3, 6, 5)
+        self.pool = nn.MaxPool2d(2, 2)
+        self.conv2 = nn.Conv2d(6, 16, 5)
+        self.fc1 = nn.Linear(16 * 5 * 5, 120)
+        self.fc2 = nn.Linear(120, 84)
+        self.fc3 = nn.Linear(84, 10)
+
+    def forward(self, x):
+        x = self.pool(F.relu(self.conv1(x)))
+        x = self.pool(F.relu(self.conv2(x)))
+        x = x.view(-1, 16 * 5 * 5)
+        x = F.relu(self.fc1(x))
+        x = F.relu(self.fc2(x))
+        return self.fc3(x)
+```
+
+Data loading uses [Flower Datasets](https://flower.ai/docs/datasets/) to download and partition CIFAR-10 across clients:
+
+```python task.py
+def load_data(partition_id: int, num_partitions: int, batch_size: int):
+    """Load partition CIFAR10 data."""
+    global fds
+    if fds is None:
+        partitioner = IidPartitioner(num_partitions=num_partitions)
+        fds = FederatedDataset(
+            dataset="uoft-cs/cifar10",
+            partitioners={"train": partitioner},
+        )
+    partition = fds.load_partition(partition_id)
+    partition_train_test = partition.train_test_split(test_size=0.2, seed=42)
+    partition_train_test = partition_train_test.with_transform(apply_transforms)
+    trainloader = DataLoader(
+        partition_train_test["train"], batch_size=batch_size, shuffle=True
+    )
+    testloader = DataLoader(partition_train_test["test"], batch_size=batch_size)
+    return trainloader, testloader
+```
+
+</Step>
+
+<Step title="Understand the ClientApp">
+
+`client_app.py` defines how each client trains and evaluates. It handles two message types: `train` and `evaluate`.
+
+```python client_app.py
+app = ClientApp()
+
+
+@app.train()
+def train(msg: Message, context: Context):
+    """Train the model on local data."""
+
+    # Load the model and initialize it with the received weights
+    model = Net()
+    model.load_state_dict(msg.content["arrays"].to_torch_state_dict())
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+
+    # Load the data
+    partition_id = context.node_config["partition-id"]
+    num_partitions = context.node_config["num-partitions"]
+    batch_size = context.run_config["batch-size"]
+    trainloader, _ = load_data(partition_id, num_partitions, batch_size)
+
+    # Call the training function
+    train_loss = train_fn(
+        model,
+        trainloader,
+        context.run_config["local-epochs"],
+        msg.content["config"]["lr"],
+        device,
+    )
+
+    # Construct and return reply Message
+    model_record = ArrayRecord(model.state_dict())
+    metrics = {
+        "train_loss": train_loss,
+        "num-examples": len(trainloader.dataset),
+    }
+    metric_record = MetricRecord(metrics)
+    content = RecordDict({"arrays": model_record, "metrics": metric_record})
+    return Message(content=content, reply_to=msg)
+```
+
+The `@app.evaluate()` handler works the same way: it receives model weights, evaluates on local data, and returns metrics.
+
+</Step>
+
+<Step title="Understand the ServerApp">
+
+`server_app.py` defines the server logic. It uses the built-in `FedAvg` strategy to coordinate training rounds:
+
+```python server_app.py
+app = ServerApp()
+
+
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    """Main entry point for the ServerApp."""
+
+    # Read run config
+    fraction_evaluate: float = context.run_config["fraction-evaluate"]
+    num_rounds: int = context.run_config["num-server-rounds"]
+    lr: float = context.run_config["learning-rate"]
+
+    # Load global model
+    global_model = Net()
+    arrays = ArrayRecord(global_model.state_dict())
+
+    # Initialize FedAvg strategy
+    strategy = FedAvg(fraction_evaluate=fraction_evaluate)
+
+    # Start strategy, run FedAvg for `num_rounds`
+    result = strategy.start(
+        grid=grid,
+        initial_arrays=arrays,
+        train_config=ConfigRecord({"lr": lr}),
+        num_rounds=num_rounds,
+        evaluate_fn=global_evaluate,
+    )
+
+    # Save final model to disk
+    print("\nSaving final model to disk...")
+    state_dict = result.arrays.to_torch_state_dict()
+    torch.save(state_dict, "final_model.pt")
+```
+
+The `evaluate_fn` (`global_evaluate`) is called after each round to measure accuracy on a centralized test set.
+
+</Step>
+
+<Step title="Review the app configuration">
+
+`pyproject.toml` declares which components make up the Flower app, and sets default run configuration values:
+
+```toml pyproject.toml
+[tool.flwr.app.components]
+serverapp = "pytorchexample.server_app:app"
+clientapp = "pytorchexample.client_app:app"
+
+[tool.flwr.app.config]
+num-server-rounds = 3
+fraction-evaluate = 0.5
+local-epochs = 1
+learning-rate = 0.1
+batch-size = 32
+```
+
+</Step>
+
+<Step title="Run the federated learning system">
+
+From inside the `quickstart-pytorch` directory, run:
+
+```bash
+flwr run . --stream
+```
+
+Flower starts a local SuperLink, submits the run, and streams logs to your terminal. You will see output like:
+
+```
+Starting local SuperLink on 127.0.0.1:39093...
+Successfully started run 1859953118041441032
+INFO :      Starting FedAvg strategy:
+INFO :          Number of rounds: 3
+INFO :      [ROUND 1/3]
+INFO :      configure_train: Sampled 5 nodes (out of 10)
+INFO :      aggregate_train: Received 5 results and 0 failures
+...
+```
+
+After all rounds complete, the final model is saved to `final_model.pt`.
+
+<Tip>
+You can override run configuration values without editing `pyproject.toml`:
+
+```bash
+flwr run . --run-config "num-server-rounds=5 learning-rate=0.05" --stream
+```
+</Tip>
+
+</Step>
+
+</Steps>
+
+## What just happened?
+
+You ran a complete federated learning system:
+
+- The **ServerApp** initialized a global model and ran 3 rounds of FedAvg.
+- The **ClientApp** ran on each simulated node, trained on a local partition of CIFAR-10, and returned updated weights.
+- The server aggregated weights after each round and evaluated the global model on a centralized test set.
+- The final global model was saved to disk.
+
+All of this happened without any client sending raw training data to the server.
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
-<CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
-</CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>
+<Columns cols={2}>
+  <Card title="Build a client app" icon="mobile" href="/guides/client-app">
+    Learn the full ClientApp API: train, evaluate, and custom message handlers.
+  </Card>
+  <Card title="Build a server app" icon="server" href="/guides/server-app">
+    Control rounds, configure strategies, and run server-side evaluation.
+  </Card>
+  <Card title="Run simulations" icon="play" href="/guides/simulation">
+    Scale to hundreds of clients and configure GPU acceleration.
+  </Card>
+  <Card title="Architecture" icon="diagram-project" href="/concepts/architecture">
+    Understand the SuperLink, SuperNode, and app lifecycle in depth.
+  </Card>
+</Columns>

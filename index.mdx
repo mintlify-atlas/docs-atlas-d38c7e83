@@ -1,97 +1,86 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Welcome to Flower AI"
+description: "Flower is a friendly federated AI framework for building privacy-preserving machine learning systems that run across any device, with any ML framework."
 ---
 
-## Setting up
+Flower (`flwr`) lets you build federated learning systems that train models across distributed clients — without centralizing raw data. It works with PyTorch, TensorFlow, JAX, scikit-learn, XGBoost, Hugging Face, and more.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get a federated learning system running in minutes with a real example.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Installation" icon="download" href="/installation">
+    Install Flower and set up your environment.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Architecture" icon="diagram-project" href="/concepts/architecture">
+    Understand how SuperLink, SuperNode, and Apps fit together.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/client">
+    Explore the full Python API and CLI reference.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What is federated learning?
 
-Everything you need to create world-class documentation.
+In federated learning, a model is trained across many clients (devices or servers) that each hold their own private data. Rather than sending data to a central server, clients send model updates — keeping raw data local and private.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+Flower makes this straightforward to implement, simulate, and deploy at scale.
 
-## Need inspiration?
+## Choose your path
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<CardGroup cols={2}>
+  <Card title="Build a client app" icon="mobile" href="/guides/client-app">
+    Implement a `ClientApp` that trains your model on local data.
+  </Card>
+  <Card title="Build a server app" icon="server" href="/guides/server-app">
+    Implement a `ServerApp` that coordinates training across clients.
+  </Card>
+  <Card title="Use strategies" icon="sliders" href="/guides/strategies">
+    Select and customize aggregation strategies like FedAvg and FedProx.
+  </Card>
+  <Card title="Run simulations" icon="play" href="/guides/simulation">
+    Test your federated system locally using the Flower simulation engine.
+  </Card>
+</CardGroup>
+
+## Framework integrations
+
+Flower works with every major ML framework out of the box.
+
+<CardGroup cols={3}>
+  <Card title="PyTorch" icon="fire" href="/examples/pytorch">
+    Train neural networks with federated averaging.
+  </Card>
+  <Card title="TensorFlow" icon="brain" href="/examples/tensorflow">
+    Federated learning with Keras models.
+  </Card>
+  <Card title="Hugging Face" icon="face-smile" href="/examples/huggingface">
+    Federated fine-tuning of language models.
+  </Card>
+  <Card title="XGBoost" icon="tree" href="/examples/xgboost">
+    Federated gradient boosting across clients.
+  </Card>
+  <Card title="scikit-learn" icon="flask" href="/concepts/federated-learning">
+    Classical ML algorithms in a federated setting.
+  </Card>
+  <Card title="Privacy & Security" icon="shield" href="/concepts/privacy-security">
+    Differential privacy and secure aggregation built in.
+  </Card>
+</CardGroup>
+
+## Deploy to production
+
+<CardGroup cols={2}>
+  <Card title="Run locally" icon="laptop" href="/deployment/local">
+    Set up a local SuperLink and SuperNode for testing.
+  </Card>
+  <Card title="Deploy with Docker" icon="docker" href="/deployment/docker">
+    Containerized deployment for production environments.
+  </Card>
+  <Card title="TLS & authentication" icon="lock" href="/deployment/tls-authentication">
+    Secure your federation with TLS and node authentication.
+  </Card>
+  <Card title="Cloud deployment" icon="cloud" href="/deployment/cloud">
+    Deploy Flower on GCP, Azure, or OpenShift.
+  </Card>
+</CardGroup>

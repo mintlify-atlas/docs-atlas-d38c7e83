@@ -1,0 +1,158 @@
+---
+title: "Installation"
+description: "Install Flower (flwr) using pip, conda, or mamba, and verify your setup."
+---
+
+## Requirements
+
+Flower requires **Python 3.10 or later** (up to Python 3.13). CPython is the supported implementation.
+
+<Note>
+Flower is tested on Linux and macOS. Windows is supported but some features (such as Ray-based simulation on Python 3.13) are not available on Windows.
+</Note>
+
+## Install Flower
+
+<CodeGroup>
+
+```bash pip
+pip install flwr
+```
+
+```bash pip (simulation)
+pip install "flwr[simulation]"
+```
+
+```bash conda
+conda install flwr
+```
+
+```bash mamba
+mamba install flwr
+```
+
+</CodeGroup>
+
+### Choose the right install
+
+| Command | When to use |
+|---|---|
+| `pip install flwr` | Standard install. Includes the CLI, gRPC transport, and Deployment Engine components. |
+| `pip install "flwr[simulation]"` | Adds the Ray-based Simulation Engine. Use this when running `flwr run` locally or in notebooks. |
+| `pip install "flwr[rest]"` | Adds REST transport (Starlette + uvicorn). Use this when configuring the SuperLink or SuperNode with REST instead of gRPC. |
+
+<Tip>
+If you are just getting started, install `flwr[simulation]`. It includes everything you need to run local federated learning experiments.
+</Tip>
+
+To install both extras at once:
+
+```bash
+pip install "flwr[simulation,rest]"
+```
+
+## Verify the installation
+
+After installation, verify that Flower is available by checking the version:
+
+```bash
+flwr --version
+```
+
+Expected output:
+
+```
+Flower version: 1.29.0
+```
+
+You can also verify from Python:
+
+```python
+import flwr
+print(flwr.__version__)
+```
+
+## Install a pre-release or nightly build
+
+<AccordionGroup>
+  <Accordion title="Install a pre-release version">
+    Pre-release versions (alpha, beta, release candidate) are available on PyPI before the stable release:
+
+    ```bash
+    pip install -U --pre flwr
+    ```
+
+    With simulation:
+
+    ```bash
+    pip install -U --pre "flwr[simulation]"
+    ```
+  </Accordion>
+  <Accordion title="Install the nightly build">
+    The latest (potentially unstable) changes are published as nightly releases:
+
+    ```bash
+    pip install -U flwr-nightly
+    ```
+
+    With simulation:
+
+    ```bash
+    pip install -U "flwr-nightly[simulation]"
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## CLI entry points
+
+Installing `flwr` registers the following commands:
+
+| Command | Description |
+|---|---|
+| `flwr` | Main CLI: `flwr run`, `flwr new`, `flwr list`, `flwr log`, `flwr stop` |
+| `flower-superlink` | Start the SuperLink (central coordination server) |
+| `flower-supernode` | Start a SuperNode (client-side execution node) |
+| `flower-superexec` | Start the SuperExec process (executes ServerApps) |
+| `flwr-serverapp` | Run a ServerApp process directly |
+| `flwr-clientapp` | Run a ClientApp process directly |
+| `flwr-simulation` | Start the Simulation Engine |
+
+For local development you only need `flwr`. The other commands are used when deploying a real federation with separate processes.
+
+Use `--help` on any command to see available options:
+
+```bash
+flwr --help
+flower-superlink --help
+flower-supernode --help
+```
+
+## Set up conda-forge (conda/mamba only)
+
+If you have not added `conda-forge` to your channels, run this once before installing:
+
+```bash
+conda config --add channels conda-forge
+conda config --set channel_priority strict
+```
+
+Then install:
+
+```bash
+conda install flwr
+```
+
+## Install with Docker
+
+Flower publishes official Docker images on Docker Hub. See the [Docker deployment guide](/deployment/docker) for instructions on running `flower-superlink` and `flower-supernode` in containers.
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Run a complete federated learning example with PyTorch.
+  </Card>
+  <Card title="Introduction" icon="book" href="/introduction">
+    Learn about Flower's architecture and design principles.
+  </Card>
+</Columns>

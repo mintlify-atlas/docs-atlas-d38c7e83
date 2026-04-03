@@ -1,0 +1,388 @@
+---
+title: "Federated Fine-tuning with Hugging Face"
+description: "Federate the fine-tuning of a Hugging Face transformer model across multiple clients using Flower and FedAvg."
+---
+
+This example shows how to fine-tune a pre-trained Hugging Face transformer model using federated learning. Ten simulated clients each hold a partition of the IMDB sentiment dataset and fine-tune a shared `bert-tiny` model for binary classification. The server aggregates client updates each round using `FedAvg`.
+
+The source code lives in [`examples/quickstart-huggingface`](https://github.com/flwrlabs/flower/tree/main/examples/quickstart-huggingface) in the Flower GitHub repository.
+
+## Project structure
+
+```
+quickstart-huggingface/
+├── huggingface_example/
+│   ├── __init__.py
+│   ├── client_app.py   # ClientApp with train and evaluate handlers
+│   ├── server_app.py   # ServerApp running FedAvg
+│   └── task.py         # Data loading, model loading, train/test functions
+├── pyproject.toml      # Dependencies and Flower app configuration
+└── README.md
+```
+
+## Get started
+
+<Steps>
+  <Step title="Install Flower">
+    ```bash
+    pip install flwr[simulation]
+    ```
+  </Step>
+
+  <Step title="Bootstrap the project">
+    ```bash
+    flwr new @flwrlabs/quickstart-huggingface
+    ```
+  </Step>
+
+  <Step title="Install project dependencies">
+    ```bash
+    pip install -e .
+    ```
+  </Step>
+
+  <Step title="Run the federation">
+    ```bash
+    flwr run . --stream
+    ```
+
+    Expected output:
+
+    ```
+    INFO :      Starting FedAvg strategy:
+    INFO :          ├── Number of rounds: 3
+    INFO :      [ROUND 1/3]
+    INFO :      configure_train: Sampled 5 nodes (out of 10)
+    INFO :      aggregate_train: Received 5 results and 0 failures
+    INFO :          └──> Aggregated MetricRecord: {'train_loss': 0.6974}
+    INFO :      configure_evaluate: Sampled 10 nodes (out of 10)
+    INFO :      aggregate_evaluate: Received 10 results and 0 failures
+    INFO :          └──> Aggregated MetricRecord: {'val_loss': 0.0223, 'val_accuracy': 0.5024}
+    ...
+    Saving final model to disk...
+    ```
+
+    If you have a GPU, pass the GPU simulation profile:
+
+    ```bash
+    flwr run . localhost-gpu --stream
+    ```
+
+    Override config values at runtime:
+
+    ```bash
+    flwr run . --run-config "num-server-rounds=5 fraction-train=0.2"
+    ```
+  </Step>
+</Steps>
+
+## Code walkthrough
+
+### Data loading and tokenization (`task.py`)
+
+The IMDB dataset is partitioned into `num_partitions` IID slices using Flower Datasets. Each client's partition is tokenized using the tokenizer from the pretrained model, so the tokenizer is loaded from the same `model_name` string used to load the model weights. This ensures consistency between tokenization and model vocabulary.
+
+```python task.py
+from typing import Any
+
+import torch
+from datasets.utils.logging import disable_progress_bar
+from evaluate import load as load_metric
+from flwr_datasets import FederatedDataset
+from flwr_datasets.partitioner import IidPartitioner
+from torch.optim import AdamW
+from torch.utils.data import DataLoader
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    DataCollatorWithPadding,
+)
+
+disable_progress_bar()
+fds = None  # Cache FederatedDataset
+
+
+def load_data(
+    partition_id: int, num_partitions: int, model_name: str
+) -> tuple[DataLoader[Any], DataLoader[Any]]:
+    """Load IMDB data (training and eval)"""
+    # Only initialize `FederatedDataset` once
+    global fds
+    if fds is None:
+        # Partition the IMDB dataset into N partitions
+        partitioner = IidPartitioner(num_partitions=num_partitions)
+        fds = FederatedDataset(
+            dataset="stanfordnlp/imdb", partitioners={"train": partitioner}
+        )
+    partition = fds.load_partition(partition_id)
+    # Divide data: 80% train, 20% test
+    partition_train_test = partition.train_test_split(test_size=0.2, seed=42)
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name, model_max_length=512)
+
+    def tokenize_function(examples):
+        return tokenizer(examples["text"], truncation=True, add_special_tokens=True)
+
+    partition_train_test = partition_train_test.map(tokenize_function, batched=True)
+    partition_train_test = partition_train_test.remove_columns("text")
+    partition_train_test = partition_train_test.rename_column("label", "labels")
+
+    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+    trainloader = DataLoader(
+        partition_train_test["train"],
+        shuffle=True,
+        batch_size=32,
+        collate_fn=data_collator,
+    )
+
+    testloader = DataLoader(
+        partition_train_test["test"], batch_size=32, collate_fn=data_collator
+    )
+
+    return trainloader, testloader
+```
+
+`DataCollatorWithPadding` pads sequences in each batch to the same length, which is required because IMDB reviews vary in length and the transformer expects fixed-shape inputs per batch.
+
+### The model (`task.py`)
+
+The model is loaded from the Hugging Face Hub using `AutoModelForSequenceClassification`. In this example the default model is [`prajjwal1/bert-tiny`](https://huggingface.co/prajjwal1/bert-tiny), a lightweight BERT variant suitable for running on CPUs. You can substitute any compatible model by changing `model-name` in `pyproject.toml`.
+
+```python task.py
+def get_model(model_name):
+    return AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=2)
+```
+
+The training and evaluation loops are standard PyTorch — no Flower-specific code is required here.
+
+```python task.py
+def train_fn(net, trainloader, epochs, device) -> None:
+    optimizer = AdamW(net.parameters(), lr=5e-5)
+    net.train()
+    for _ in range(epochs):
+        for batch in trainloader:
+            batch = {k: v.to(device) for k, v in batch.items()}
+            outputs = net(**batch)
+            loss = outputs.loss
+            loss.backward()
+            optimizer.step()
+            optimizer.zero_grad()
+
+
+def test_fn(net, testloader, device) -> tuple[Any | float, Any]:
+    metric = load_metric("accuracy")
+    loss = 0
+    net.eval()
+    for batch in testloader:
+        batch = {k: v.to(device) for k, v in batch.items()}
+        with torch.no_grad():
+            outputs = net(**batch)
+        logits = outputs.logits
+        loss += outputs.loss.item()
+        predictions = torch.argmax(logits, dim=-1)
+        metric.add_batch(predictions=predictions, references=batch["labels"])
+    loss /= len(testloader.dataset)
+    accuracy = metric.compute()["accuracy"]
+    return loss, accuracy
+```
+
+### The ClientApp (`client_app.py`)
+
+Hugging Face `transformers` models expose their parameters through PyTorch's `state_dict`, so the weight exchange pattern is identical to the PyTorch example: use `ArrayRecord.to_torch_state_dict()` to decode received weights and `ArrayRecord(model.state_dict())` to encode updated weights for the reply.
+
+```python client_app.py
+import warnings
+
+import torch
+from flwr.app import ArrayRecord, Context, Message, MetricRecord, RecordDict
+from flwr.clientapp import ClientApp
+from transformers import logging
+
+from huggingface_example.task import get_model, load_data, test_fn, train_fn
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+# To mute warnings reminding that we need to train the model to a downstream task
+# This is something this example does.
+logging.set_verbosity_error()
+
+# Flower ClientApp
+app = ClientApp()
+
+
+@app.train()
+def train(msg: Message, context: Context) -> Message:
+    """Train the model on local data."""
+
+    # Get this client's dataset partition
+    partition_id = context.node_config["partition-id"]
+    num_partitions = context.node_config["num-partitions"]
+    model_name = context.run_config["model-name"]
+    trainloader, _ = load_data(partition_id, num_partitions, model_name)
+
+    # Load model
+    model = get_model(model_name)
+
+    # Initialize it with the received weights
+    arrays = msg.content["arrays"]
+    model.load_state_dict(arrays.to_torch_state_dict(), strict=True)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+
+    # Train the model on local data
+    train_fn(model, trainloader, epochs=1, device=device)
+
+    # Construct and return reply Message
+    model_record = ArrayRecord(model.state_dict())
+    metrics = MetricRecord({"num-examples": len(trainloader)})
+    # Construct RecordDict and add ArrayRecord and MetricRecord
+    content = RecordDict({"arrays": model_record, "metrics": metrics})
+    return Message(content=content, reply_to=msg)
+
+
+@app.evaluate()
+def evaluate(msg: Message, context: Context) -> Message:
+    """Evaluate the model on local data."""
+
+    # Get this client's dataset partition
+    partition_id = context.node_config["partition-id"]
+    num_partitions = context.node_config["num-partitions"]
+    model_name = context.run_config["model-name"]
+    _, testloader = load_data(partition_id, num_partitions, model_name)
+
+    # Load model
+    model = get_model(model_name)
+
+    # Initialize it with the received weights
+    arrays = msg.content["arrays"]
+    model.load_state_dict(arrays.to_torch_state_dict(), strict=True)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+
+    # Evaluate the model on local data
+    loss, accuracy = test_fn(model, testloader, device=device)
+
+    # Construct and return reply Message
+    model_record = ArrayRecord(model.state_dict())
+    metrics = MetricRecord(
+        {
+            "num-examples": len(testloader),
+            "loss": float(loss),
+            "accuracy": float(accuracy),
+        }
+    )
+    # Construct RecordDict and add ArrayRecord and MetricRecord
+    content = RecordDict({"arrays": model_record, "metrics": metrics})
+    return Message(content=content, reply_to=msg)
+```
+
+<Note>
+`model_name` is read from `context.run_config["model-name"]` so the same client code works with any compatible Hugging Face model. Change the model by updating `model-name` in `pyproject.toml` or passing `--run-config "model-name=bert-base-uncased"` at runtime.
+</Note>
+
+### The ServerApp (`server_app.py`)
+
+The server loads the initial model from the Hugging Face Hub, extracts its `state_dict` into an `ArrayRecord`, and runs `FedAvg`. After all rounds complete, the final aggregated weights are saved to disk.
+
+```python server_app.py
+import torch
+from flwr.app import ArrayRecord, Context
+from flwr.serverapp import Grid, ServerApp
+from flwr.serverapp.strategy import FedAvg
+
+from huggingface_example.task import get_model
+
+app = ServerApp()
+
+
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+
+    # Define model to federate and extract parameters
+    model_name = context.run_config["model-name"]
+    model = get_model(model_name)
+    arrays = ArrayRecord(model.state_dict())
+
+    # Instantiate strategy
+    fraction_train = context.run_config["fraction-train"]
+    fraction_evaluate = context.run_config["fraction-evaluate"]
+    strategy = FedAvg(
+        fraction_train=fraction_train,
+        fraction_evaluate=fraction_evaluate,
+    )
+
+    num_rounds = context.run_config["num-server-rounds"]
+    # Start the strategy
+    result = strategy.start(
+        grid=grid,
+        initial_arrays=arrays,
+        num_rounds=num_rounds,
+    )
+
+    # Save final model to disk
+    print("\nSaving final model to disk...")
+    state_dict = result.arrays.to_torch_state_dict()
+    torch.save(state_dict, "final_model.pt")
+```
+
+### Configuration (`pyproject.toml`)
+
+```toml pyproject.toml
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quickstart-huggingface"
+version = "1.0.1"
+description = "Federated Learning with Hugginface Transformers and Flower (Quickstart Example)"
+license = "Apache-2.0"
+dependencies = [
+    "flwr[simulation]>=1.28.0",
+    "flwr-datasets>=0.6.0",
+    "torch==2.8.0",
+    "transformers>=4.30.0,<5.0",
+    "evaluate>=0.4.0,<1.0",
+    "scikit-learn>=1.3.1, <2.0",
+]
+
+[tool.flwr.app]
+publisher = "flwrlabs"
+
+[tool.flwr.app.components]
+serverapp = "huggingface_example.server_app:app"
+clientapp = "huggingface_example.client_app:app"
+
+[tool.flwr.app.config]
+num-server-rounds = 3
+model-name = "prajjwal1/bert-tiny"
+fraction-train = 0.05
+fraction-evaluate = 0.1
+```
+
+<Tip>
+`fraction-train = 0.05` means only 5% of the 10 nodes (i.e. 1 node) participates in training per round. This is intentionally low to keep the quickstart fast. Increase it for more thorough training.
+</Tip>
+
+## Using a larger model
+
+`bert-tiny` is used here because it trains quickly on CPU. Any model available on the Hugging Face Hub that supports sequence classification with two labels works as a drop-in replacement. For example:
+
+```bash
+flwr run . --run-config "model-name=distilbert-base-uncased"
+```
+
+## Advanced LLM fine-tuning with FlowerTune
+
+For production-grade federated LLM fine-tuning with parameter-efficient methods (LoRA, QLoRA) and privacy mechanisms, see the [FlowerTune LLM](https://github.com/flwrlabs/flower/tree/main/examples/flowertune-llm) example. It includes domain-specific variants for:
+
+- General NLP (`flowertune-llm-general-nlp`)
+- Code generation (`flowertune-llm-code`)
+- Finance (`flowertune-llm-finance`)
+- Medical (`flowertune-llm-medical`)
+
+## Next steps
+
+- Replace `IidPartitioner` with a non-IID partitioner to simulate clients with different review sentiments in their local data.
+- Add a centralized evaluation function using the IMDB test split to track global model accuracy each round.
+- See [FlowerTune LLM](https://github.com/flwrlabs/flower/tree/main/examples/flowertune-llm) for parameter-efficient fine-tuning of large language models.

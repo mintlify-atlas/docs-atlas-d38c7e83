@@ -1,0 +1,308 @@
+---
+title: "Client Middleware (Mods)"
+description: "Learn how mods work as middleware in the ClientApp message pipeline, and how to use built-in and custom mods."
+---
+
+Mods (short for modifiers) are middleware functions that wrap the `ClientApp` message handling pipeline. They can inspect, transform, or act on messages before they reach the handler and after the handler returns a reply. This pattern is similar to middleware stacks in web frameworks.
+
+## What is a Mod?
+
+A mod is any callable with the following signature:
+
+```python
+from flwr.common import Context, Message
+from flwr.clientapp.typing import ClientAppCallable
+
+def my_mod(msg: Message, ctx: Context, call_next: ClientAppCallable) -> Message:
+    # 1. Optionally inspect/modify the incoming message
+    # 2. Call the next layer (another mod, or the actual handler)
+    out_msg = call_next(msg, ctx)
+    # 3. Optionally inspect/modify the outgoing reply
+    return out_msg
+```
+
+The three arguments are:
+- `msg`: The incoming `Message` from the server.
+- `ctx`: The `Context` for this node.
+- `call_next`: A callable to invoke the next layer in the chain (another mod, or the registered handler function).
+
+## How the middleware chain works
+
+<Steps>
+  <Step title="App-wide mods run first">
+    Mods registered at the `ClientApp` level (`mods=[...]`) apply to every message type (`train`, `evaluate`, `query`).
+
+    ```python
+    from flwr.clientapp import ClientApp
+    from flwr.clientapp.mod import message_size_mod
+
+    app = ClientApp(mods=[message_size_mod])
+    ```
+  </Step>
+
+  <Step title="Function-specific mods run next">
+    Mods registered on a specific decorator (`@app.train(mods=[...])`) apply only to that handler.
+
+    ```python
+    from flwr.clientapp.mod import LocalDpMod
+
+    local_dp = LocalDpMod(
+        clipping_norm=1.0,
+        sensitivity=0.5,
+        epsilon=1.0,
+        delta=1e-5,
+    )
+
+    @app.train(mods=[local_dp])
+    def train(msg, context):
+        ...
+    ```
+  </Step>
+
+  <Step title="Handler runs in the middle">
+    After all mods have run their pre-processing, the actual handler (`train`, `evaluate`, etc.) executes and returns a reply `Message`.
+  </Step>
+
+  <Step title="Mods run again in reverse on the way out">
+    Each mod's code after `call_next(msg, ctx)` runs on the way back out, in reverse order. App-wide mods run last on the return path.
+  </Step>
+</Steps>
+
+### Execution order example
+
+Given:
+
+```python
+app = ClientApp(mods=[mod_A, mod_B])
+
+@app.train(mods=[mod_C, mod_D])
+def train(msg, ctx):
+    return reply
+```
+
+For an incoming **train** message, the execution order is:
+
+1. `mod_A` (before — app-wide)
+2. `mod_B` (before — app-wide)
+3. `mod_C` (before — function-specific)
+4. `mod_D` (before — function-specific)
+5. `train` handler
+6. `mod_D` (after — function-specific)
+7. `mod_C` (after — function-specific)
+8. `mod_B` (after — app-wide)
+9. `mod_A` (after — app-wide)
+
+## Built-in mods
+
+All built-in mods are available from `flwr.clientapp.mod`:
+
+```python
+from flwr.clientapp.mod import (
+    LocalDpMod,          # Local differential privacy (clip + noise)
+    fixedclipping_mod,   # Client-side fixed clipping for central DP
+    adaptiveclipping_mod, # Client-side adaptive clipping for central DP
+    message_size_mod,    # Logs incoming/outgoing message sizes in bytes
+    arrays_size_mod,     # Logs ArrayRecord element counts and byte sizes
+)
+```
+
+### LocalDpMod — local differential privacy
+
+`LocalDpMod` applies local differential privacy to model updates before they are sent to the server. It clips the update relative to the parameters received from the server, then adds calibrated Gaussian noise.
+
+```python
+from flwr.clientapp import ClientApp
+from flwr.clientapp.mod import LocalDpMod
+
+local_dp_mod = LocalDpMod(
+    clipping_norm=1.0,  # Maximum L2 norm of the model update
+    sensitivity=0.5,    # Sensitivity of the client model
+    epsilon=1.0,        # Privacy budget (smaller = more private)
+    delta=1e-5,         # Failure probability (smaller = stricter guarantee)
+)
+
+app = ClientApp(mods=[local_dp_mod])
+```
+
+`LocalDpMod` operates only on messages of type `MessageType.TRAIN`. It requires the message content to contain exactly one `ArrayRecord`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `clipping_norm` | `float` | L2 norm threshold. Updates above this are clipped. Must be positive. |
+| `sensitivity` | `float` | Sensitivity of the local model. Must be non-negative. |
+| `epsilon` | `float` | Privacy budget. Smaller values give stronger privacy. |
+| `delta` | `float` | Failure probability. Smaller values give stricter guarantees. |
+
+The noise standard deviation is computed as:
+
+```
+std_dev = sensitivity × sqrt(2 × ln(1.25 / delta)) / epsilon
+```
+
+### fixedclipping_mod — client-side central DP
+
+`fixedclipping_mod` clips client updates on the client side before sending them to the server. It is intended for use with the `DifferentialPrivacyClientSideFixedClipping` server-side strategy wrapper, which sends the `clipping_norm` value to the client via the `ConfigRecord`.
+
+```python
+from flwr.clientapp import ClientApp
+from flwr.clientapp.mod import fixedclipping_mod
+
+app = ClientApp(mods=[fixedclipping_mod])
+```
+
+<Warning>
+`fixedclipping_mod` must be used together with `DifferentialPrivacyClientSideFixedClipping` in the `ServerApp`. The strategy wrapper injects the `clipping_norm` into the message `ConfigRecord`. If the key is not present, the mod returns an error message.
+</Warning>
+
+### adaptiveclipping_mod — client-side adaptive clipping
+
+`adaptiveclipping_mod` clips updates using an adaptively computed norm and sends a norm bit back to the server for updating the clipping value in the next round. Use with `DifferentialPrivacyClientSideAdaptiveClipping`.
+
+```python
+from flwr.clientapp.mod import adaptiveclipping_mod
+
+app = ClientApp(mods=[adaptiveclipping_mod])
+```
+
+### message_size_mod — communication logging
+
+Logs the total byte size of each incoming and outgoing message:
+
+```python
+from flwr.clientapp.mod import message_size_mod
+
+app = ClientApp(mods=[message_size_mod])
+```
+
+Example output:
+```
+INFO flwr 2025-01-01 12:00:00,000 | Incoming message size: 48234 bytes
+INFO flwr 2025-01-01 12:00:00,001 | Outgoing message size: 48234 bytes
+```
+
+### arrays_size_mod — array statistics logging
+
+Logs per-`ArrayRecord` element counts and byte sizes:
+
+```python
+from flwr.clientapp.mod import arrays_size_mod
+
+app = ClientApp(mods=[arrays_size_mod])
+```
+
+## Applying mods to a ClientApp
+
+### Application-wide mods
+
+Pass mods in the `mods` argument to `ClientApp`. They apply to all registered handlers:
+
+```python
+from flwr.clientapp import ClientApp
+from flwr.clientapp.mod import LocalDpMod, message_size_mod
+
+local_dp = LocalDpMod(clipping_norm=1.0, sensitivity=0.5, epsilon=1.0, delta=1e-5)
+
+app = ClientApp(mods=[message_size_mod, local_dp])
+
+@app.train()
+def train(msg, context):
+    ...
+
+@app.evaluate()
+def evaluate(msg, context):
+    ...
+```
+
+Both `train` and `evaluate` handlers will have `message_size_mod` and `local_dp` applied.
+
+### Function-specific mods
+
+Pass mods in the `mods` argument of the decorator. They apply only to that handler:
+
+```python
+from flwr.clientapp import ClientApp
+from flwr.clientapp.mod import LocalDpMod, message_size_mod
+
+local_dp = LocalDpMod(clipping_norm=1.0, sensitivity=0.5, epsilon=1.0, delta=1e-5)
+
+app = ClientApp()
+
+# local_dp only applies to the train handler
+@app.train(mods=[local_dp])
+def train(msg, context):
+    ...
+
+# message_size_mod only applies to the evaluate handler
+@app.evaluate(mods=[message_size_mod])
+def evaluate(msg, context):
+    ...
+```
+
+## Writing a custom mod
+
+A custom mod is any Python callable (function or class with `__call__`) that follows the mod signature.
+
+### Function-based mod
+
+```python
+from flwr.common import Context, Message
+from flwr.clientapp.typing import ClientAppCallable
+from logging import INFO
+from flwr.common.logger import log
+import time
+
+
+def timing_mod(msg: Message, ctx: Context, call_next: ClientAppCallable) -> Message:
+    """Log the time taken by the handler."""
+    start = time.perf_counter()
+
+    # Call the next layer (runs the handler and any inner mods)
+    out_msg = call_next(msg, ctx)
+
+    elapsed = time.perf_counter() - start
+    log(INFO, "Handler took %.4f seconds", elapsed)
+    return out_msg
+```
+
+### Class-based mod (for configurable mods)
+
+```python
+from flwr.common import Context, Message
+from flwr.clientapp.typing import ClientAppCallable
+
+
+class RoundFilterMod:
+    """Only process messages for rounds above a threshold."""
+
+    def __init__(self, min_round: int = 0):
+        self.min_round = min_round
+
+    def __call__(
+        self, msg: Message, ctx: Context, call_next: ClientAppCallable
+    ) -> Message:
+        # Read the current round from the config record (if present)
+        server_round = 0
+        for config_record in msg.content.config_records.values():
+            server_round = int(config_record.get("server-round", 0))
+            break
+
+        if server_round < self.min_round:
+            # Return an empty reply without processing
+            from flwr.common import RecordDict
+            return Message(content=RecordDict(), reply_to=msg)
+
+        return call_next(msg, ctx)
+```
+
+Usage:
+
+```python
+from flwr.clientapp import ClientApp
+
+round_filter = RoundFilterMod(min_round=5)
+app = ClientApp(mods=[round_filter])
+```
+
+<Tip>
+The order of mods matters. Place logging or observability mods first (outermost) and privacy or security mods last (closest to the handler) so that the privacy transformations are applied to the actual model update, not to already-transformed data.
+</Tip>

@@ -1,0 +1,337 @@
+---
+title: "Client API"
+description: "Reference for the flwr.client module, including ClientApp, NumPyClient, and Client."
+---
+
+The `flwr.client` module provides the building blocks for implementing federated learning clients.
+
+## Module exports
+
+```python
+from flwr.client import (
+    Client,
+    ClientApp,
+    ClientFn,
+    ClientFnExt,
+    NumPyClient,
+)
+```
+
+---
+
+## ClientApp
+
+`flwr.client.ClientApp` is the entry point for a Flower client application. It receives messages from the `ServerApp` via the SuperLink and dispatches them to registered handler functions.
+
+### Constructor
+
+```python
+ClientApp(
+    client_fn: ClientFnExt | None = None,
+    mods: list[Mod] | None = None,
+)
+```
+
+<ParamField path="client_fn" type="ClientFnExt | None" default="None">
+  A function with the signature `def client_fn(context: Context) -> Client`. When provided, `ClientApp` wraps it to handle legacy `train` / `evaluate` message routing automatically. Mutually exclusive with `@app.train()` / `@app.evaluate()` decorators.
+</ParamField>
+
+<ParamField path="mods" type="list[Mod] | None" default="None">
+  A list of middleware modifiers applied to every handler registered on this `ClientApp`.
+</ParamField>
+
+### Decorators
+
+#### `@app.train()`
+
+Register a function to handle `train` messages.
+
+```python
+app.train(
+    action: str = "default",
+    *,
+    mods: list[Mod] | None = None,
+) -> Callable[[ClientAppCallable], ClientAppCallable]
+```
+
+<ParamField path="action" type="str" default="default">
+  Route messages with `message_type="train.<action>"` to this function. Defaults to `"default"`, which matches bare `"train"` messages.
+</ParamField>
+
+<ParamField path="mods" type="list[Mod] | None" default="None">
+  Function-level modifiers applied in addition to app-level modifiers.
+</ParamField>
+
+The decorated function must have the signature:
+
+```python
+def train(message: Message, context: Context) -> Message:
+    ...
+```
+
+#### `@app.evaluate()`
+
+Register a function to handle `evaluate` messages.
+
+```python
+app.evaluate(
+    action: str = "default",
+    *,
+    mods: list[Mod] | None = None,
+) -> Callable[[ClientAppCallable], ClientAppCallable]
+```
+
+<ParamField path="action" type="str" default="default">
+  Route messages with `message_type="evaluate.<action>"` to this function.
+</ParamField>
+
+<ParamField path="mods" type="list[Mod] | None" default="None">
+  Function-level modifiers.
+</ParamField>
+
+#### `@app.query()`
+
+Register a function to handle `query` messages.
+
+```python
+app.query(
+    action: str = "default",
+    *,
+    mods: list[Mod] | None = None,
+) -> Callable[[ClientAppCallable], ClientAppCallable]
+```
+
+#### `@app.lifespan()`
+
+Register a lifespan context manager that runs setup before the app starts and teardown after it stops.
+
+```python
+app.lifespan() -> Callable[
+    [Callable[[Context], Iterator[None]]],
+    Callable[[Context], Iterator[None]],
+]
+```
+
+The decorated function must `yield` exactly once:
+
+```python
+@app.lifespan()
+def lifespan(context: Context) -> None:
+    # Initialization
+    print("Starting up")
+    yield  # App runs here
+    # Cleanup
+    print("Shutting down")
+```
+
+### Usage examples
+
+<CodeGroup>
+
+```python Using client_fn
+from flwr.client import ClientApp, NumPyClient
+from flwr.common import Context
+
+class FlowerClient(NumPyClient):
+    def fit(self, parameters, config):
+        # train locally ...
+        return parameters, len(X_train), {}
+
+    def evaluate(self, parameters, config):
+        # evaluate locally ...
+        return loss, len(X_test), {"accuracy": accuracy}
+
+def client_fn(context: Context):
+    return FlowerClient().to_client()
+
+app = ClientApp(client_fn=client_fn)
+```
+
+```python Using decorators
+from flwr.client import ClientApp
+from flwr.common import Context, Message
+
+app = ClientApp()
+
+@app.train()
+def train(message: Message, context: Context) -> Message:
+    # Unpack message, run local training, pack reply
+    return Message(reply_content, reply_to=message)
+
+@app.evaluate()
+def evaluate(message: Message, context: Context) -> Message:
+    return Message(reply_content, reply_to=message)
+```
+
+</CodeGroup>
+
+---
+
+## NumPyClient
+
+`flwr.client.NumPyClient` is an abstract base class that simplifies client implementation by working directly with NumPy arrays instead of serialized `Parameters` objects.
+
+```python
+from flwr.client import NumPyClient
+```
+
+Subclass `NumPyClient` and override the methods you need. Call `.to_client()` to wrap it before returning from `client_fn`.
+
+### Methods
+
+#### `get_parameters`
+
+```python
+def get_parameters(self, config: dict[str, Scalar]) -> NDArrays
+```
+
+Return the current local model parameters as a list of NumPy arrays.
+
+<ParamField path="config" type="dict[str, Scalar]">
+  Configuration values requested by the server. `Scalar` is `bool | bytes | float | int | str`.
+</ParamField>
+
+Returns `NDArrays` — a `list[numpy.ndarray]`.
+
+#### `fit`
+
+```python
+def fit(
+    self,
+    parameters: NDArrays,
+    config: dict[str, Scalar],
+) -> tuple[NDArrays, int, dict[str, Scalar]]
+```
+
+Train the model on the local dataset using the provided global parameters.
+
+<ParamField path="parameters" type="NDArrays">
+  The current global model parameters as a list of NumPy arrays.
+</ParamField>
+
+<ParamField path="config" type="dict[str, Scalar]">
+  Training configuration sent by the server (e.g., number of local epochs).
+</ParamField>
+
+Returns a 3-tuple:
+
+<ResponseField name="parameters" type="NDArrays">
+  Updated model parameters after local training.
+</ResponseField>
+
+<ResponseField name="num_examples" type="int">
+  Number of training examples used in this round.
+</ResponseField>
+
+<ResponseField name="metrics" type="dict[str, Scalar]">
+  Arbitrary metrics to report back to the server.
+</ResponseField>
+
+#### `evaluate`
+
+```python
+def evaluate(
+    self,
+    parameters: NDArrays,
+    config: dict[str, Scalar],
+) -> tuple[float, int, dict[str, Scalar]]
+```
+
+Evaluate the provided parameters on the local dataset.
+
+<ParamField path="parameters" type="NDArrays">
+  The global model parameters to evaluate.
+</ParamField>
+
+<ParamField path="config" type="dict[str, Scalar]">
+  Evaluation configuration sent by the server.
+</ParamField>
+
+Returns a 3-tuple:
+
+<ResponseField name="loss" type="float">
+  The evaluation loss on the local dataset.
+</ResponseField>
+
+<ResponseField name="num_examples" type="int">
+  Number of examples used for evaluation.
+</ResponseField>
+
+<ResponseField name="metrics" type="dict[str, Scalar]">
+  Arbitrary metrics to report back to the server.
+</ResponseField>
+
+#### `get_properties`
+
+```python
+def get_properties(self, config: Config) -> dict[str, Scalar]
+```
+
+Return a set of client properties. Override when the server queries client metadata.
+
+<ParamField path="config" type="Config">
+  Configuration parameters specifying which properties are requested.
+</ParamField>
+
+Returns `dict[str, Scalar]`.
+
+#### `to_client`
+
+```python
+def to_client(self) -> Client
+```
+
+Wrap this `NumPyClient` in a `Client` adapter. Always call this when returning from `client_fn`.
+
+---
+
+## Client
+
+`flwr.client.Client` is the lower-level abstract base class. Use it when you need full control over serialization or when working with non-NumPy frameworks.
+
+```python
+from flwr.client import Client
+```
+
+### Abstract methods
+
+#### `get_parameters`
+
+```python
+def get_parameters(self, ins: GetParametersIns) -> GetParametersRes
+```
+
+#### `fit`
+
+```python
+def fit(self, ins: FitIns) -> FitRes
+```
+
+#### `evaluate`
+
+```python
+def evaluate(self, ins: EvaluateIns) -> EvaluateRes
+```
+
+#### `get_properties`
+
+```python
+def get_properties(self, ins: GetPropertiesIns) -> GetPropertiesRes
+```
+
+All four methods have default implementations that return a "not implemented" status code, so you only need to override the methods relevant to your use case.
+
+---
+
+## ClientFn
+
+```python
+ClientFn = Callable[[str], Client]
+ClientFnExt = Callable[[Context], Client]
+```
+
+`ClientFn` is the legacy callable type (accepts a string client ID). `ClientFnExt` is the current type (accepts a `Context` object) and is what `ClientApp` expects.
+
+<Note>
+  Pass `ClientFnExt`-style functions (accepting `Context`) to `ClientApp`. The older `ClientFn` signature (accepting a string) is still accepted but deprecated.
+</Note>

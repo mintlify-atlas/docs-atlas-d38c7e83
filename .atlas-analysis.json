@@ -1,0 +1,116 @@
+{
+  "projectType": "framework",
+  "projectName": "Flower AI",
+  "projectDescription": "Flower is a friendly federated AI framework that enables building privacy-preserving federated learning systems that work with any ML framework across any device.",
+  "theme": "palm",
+  "primaryColor": "#4ca69f",
+  "lightColor": "#96c3be",
+  "darkColor": "#edf6f5",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/architecture",
+              "concepts/federated-learning",
+              "concepts/strategies",
+              "concepts/privacy-security"
+            ]
+          },
+          {
+            "group": "Building Apps",
+            "pages": [
+              "guides/client-app",
+              "guides/server-app",
+              "guides/strategies",
+              "guides/mods",
+              "guides/simulation"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "deployment/local",
+              "deployment/docker",
+              "deployment/tls-authentication",
+              "deployment/cloud"
+            ]
+          },
+          {
+            "group": "Examples & Integrations",
+            "pages": [
+              "examples/pytorch",
+              "examples/tensorflow",
+              "examples/huggingface",
+              "examples/xgboost"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Python API",
+            "pages": [
+              "api/client",
+              "api/server",
+              "api/common",
+              "api/simulation",
+              "api/strategies"
+            ]
+          },
+          {
+            "group": "CLI Reference",
+            "pages": [
+              "api/cli"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Framework-agnostic federated learning supporting PyTorch, TensorFlow, JAX, scikit-learn, XGBoost, and more",
+    "Built-in federated learning strategies including FedAvg, FedProx, FedOpt, FedYogi, and Byzantine-robust aggregation",
+    "Privacy and security via differential privacy, secure aggregation, and TLS authentication",
+    "Simulation engine powered by Ray for testing federated systems at scale",
+    "Deployment Engine with SuperLink, SuperNode, and SuperExec for production deployments",
+    "Modular middleware system (mods) for client-side behavior customization",
+    "Cross-platform support: Python, Swift (iOS), Kotlin (Android), TypeScript",
+    "CLI tooling (flwr) for creating, running, building, and managing federated apps"
+  ],
+  "publicApiSurface": [
+    "flwr.client.ClientApp",
+    "flwr.client.NumPyClient",
+    "flwr.client.Client",
+    "flwr.server.ServerApp",
+    "flwr.server.ServerConfig",
+    "flwr.server.strategy.FedAvg",
+    "flwr.server.strategy.FedProx",
+    "flwr.server.strategy.FedOpt",
+    "flwr.server.strategy.FedYogi",
+    "flwr.server.strategy.Strategy",
+    "flwr.server.Grid",
+    "flwr.common.Context",
+    "flwr.common.Message",
+    "flwr.common.RecordDict",
+    "flwr.common.Array",
+    "flwr.common.Parameters",
+    "flwr.simulation.run_simulation",
+    "flwr.clientapp.mod",
+    "flwr CLI: new, run, build, install, log, list, stop, login",
+    "flower-superlink, flower-supernode, flower-superexec (deployment)"
+  ]
+}

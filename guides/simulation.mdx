@@ -1,0 +1,253 @@
+---
+title: "Running Simulations"
+description: "Learn how to run federated learning simulations with the Flower Simulation Engine, powered by Ray."
+---
+
+The Flower Simulation Engine lets you run federated learning experiments locally — on a single machine or across multiple nodes — without setting up physical devices or a production deployment. It is the default mode when you run `flwr run`.
+
+## How the Simulation Engine works
+
+The Simulation Engine schedules, launches, and manages `ClientApp` instances on your behalf. It is powered by [Ray](https://www.ray.io/), an open-source framework for scalable Python workloads.
+
+Key properties of the Simulation Engine:
+
+- **Resource-aware**: Each virtual SuperNode (backend worker) is assigned a portion of your CPU/GPU resources. You control how many can run in parallel by configuring `client-resources-num-cpus` and `client-resources-num-gpus`.
+- **Batchable**: When more `ClientApp` instances need to run than workers are available, they are queued and executed as soon as resources free up.
+- **Self-managed**: You do not launch `ClientApp` instances manually. The Simulation Engine orchestrates everything.
+- **Ephemeral**: A `ClientApp` is only instantiated when a message needs to be processed. It is destroyed afterward, freeing its resources.
+
+<Note>
+`ClientApp` objects in the Simulation Engine are identical to those in the Deployment Engine. Switching between simulation and production deployment requires no changes to your app code.
+</Note>
+
+## Installation
+
+The Simulation Engine requires the `[simulation]` extra, which installs Ray:
+
+```bash
+pip install "flwr[simulation]"
+```
+
+<Warning>
+Ray support on Windows is experimental. On Windows, Flower simulations run best in WSL2. See the [WSL2 documentation](https://learn.microsoft.com/en-us/windows/wsl/about) for setup instructions.
+</Warning>
+
+## Running a simulation
+
+<Steps>
+  <Step title="Create a Flower app">
+    The fastest way is to use `flwr new`:
+
+    ```bash
+    flwr new @flwrlabs/quickstart-pytorch
+    ```
+
+    This generates a complete app with a `ClientApp`, `ServerApp`, and `pyproject.toml`.
+  </Step>
+
+  <Step title="Run with flwr run">
+    From inside the project directory, run:
+
+    ```bash
+    flwr run
+    ```
+
+    This is all that is needed. `flwr run` automatically uses the Simulation Engine for local profiles.
+
+    You can override run config values at launch time:
+
+    ```bash
+    flwr run . --run-config "num-server-rounds=10"
+    ```
+  </Step>
+
+  <Step title="Customize the number of rounds">
+    The `num-server-rounds` value comes from `pyproject.toml`:
+
+    ```toml
+    [tool.flwr.app.config]
+    num-server-rounds = 3
+    fraction-evaluate = 0.5
+    local-epochs = 1
+    learning-rate = 0.1
+    batch-size = 32
+    ```
+
+    Override at launch without modifying the file:
+
+    ```bash
+    flwr run . --run-config "num-server-rounds=5 local-epochs=3"
+    ```
+  </Step>
+</Steps>
+
+## Configuring the Simulation Runtime
+
+By default, the Simulation Engine simulates 10 SuperNodes and assigns 2 CPU cores to each backend worker.
+
+### Set a permanent default configuration
+
+Use `flwr federation simulation-config` to permanently change the default for your local SuperLink:
+
+```bash
+flwr federation simulation-config \
+    --num-supernodes 100 \
+    --client-resources-num-cpus 4 \
+    --client-resources-num-gpus 0.25
+```
+
+After running this command, all subsequent `flwr run` calls will use 100 SuperNodes with 4 CPUs and 25% of a GPU per `ClientApp`.
+
+### Override configuration per run
+
+Use `--federation-config` to override simulation settings for a single run without changing the permanent default:
+
+```bash
+flwr run . --federation-config="num-supernodes=256 client-resources-num-cpus=1"
+```
+
+## Understanding resource assignment and parallelism
+
+The `client-resources-num-cpus` and `client-resources-num-gpus` values control how many `ClientApp` instances can run in parallel, not how much compute each instance can actually use. The assignment is **soft**: the resources are used to compute concurrency limits, not to hard-cap what each process can access.
+
+The maximum number of concurrent `ClientApp` instances N is:
+
+```
+N = min(floor(SYS_CPUS / num_cpus), floor(SYS_GPUS / num_gpus))
+```
+
+**Example**: 1 CPU and 0.25 GPU per `ClientApp`:
+
+| System resources | Concurrent ClientApps |
+|---|---|
+| 10 CPUs + 1 GPU | 4 (GPU-limited: 1/0.25=4) |
+| 10 CPUs + 2 GPUs | 8 (GPU-limited: 2/0.25=8) |
+| 6 CPUs + 4 GPUs | 6 (CPU-limited: 6/1=6) |
+| 10 CPUs + 0 GPUs | 0 (cannot run: GPU requirement unsatisfied) |
+
+<Note>
+You can have hundreds of clients per round even if only 8 can run in parallel. The Simulation Engine batches them automatically and runs groups of 8 until all are complete.
+</Note>
+
+## Limiting total system resource usage
+
+By default, the Simulation Engine has access to all system resources. To limit it:
+
+```bash
+flwr federation simulation-config --init-args-num-cpus 4 --init-args-num-gpus 1
+```
+
+This initializes the Ray backend with only 4 CPUs and 1 GPU, regardless of what is available on the machine.
+
+## Multi-node simulations
+
+The Simulation Engine can run across multiple physical machines using Ray's cluster mode:
+
+<Steps>
+  <Step title="Ensure identical environments">
+    All nodes must have the same Python environment, code, and datasets (including the same dataset partitioning strategy).
+  </Step>
+
+  <Step title="Start Ray on the head node">
+    ```bash
+    ray start --head
+    ```
+
+    This prints a connection address like `192.168.1.132:6379`.
+  </Step>
+
+  <Step title="Attach worker nodes">
+    On each worker node:
+
+    ```bash
+    ray start --address='192.168.1.132:6379'
+    ```
+  </Step>
+
+  <Step title="Run from the head node">
+    ```bash
+    flwr run
+    ```
+
+    The Simulation Engine sees all CPU/GPU resources across the cluster and distributes `ClientApp` executions accordingly.
+  </Step>
+
+  <Step title="Tear down the cluster">
+    Run on every node (including the head):
+
+    ```bash
+    ray stop
+    ```
+  </Step>
+</Steps>
+
+<Note>
+When attaching a worker node, all its resources become visible to the head. To exclude certain resources from simulation, append `--num-cpus=<N>` or `--num-gpus=<N>` to any `ray start` command.
+</Note>
+
+## Simulation Engine vs Deployment Engine
+
+Both engines execute the same `ClientApp` and `ServerApp` code. The difference is in how client nodes are managed:
+
+| | Simulation Engine | Deployment Engine |
+|---|---|---|
+| Client nodes | Virtual (spawned by Ray) | Real (physical or virtual machines) |
+| Setup | None — runs locally | Requires SuperNode installation on each device |
+| Parallelism | Controlled by `client-resources-*` | Controlled by network and hardware |
+| State persistence | `context.state` persists for the run | `context.state` persists for the run |
+| Use case | Development, research, benchmarking | Production, real-world deployments |
+
+## Preserving state across rounds
+
+`ClientApp` instances are ephemeral — a new instance is created for each message. Use `context.state` to persist data across rounds:
+
+```python
+from flwr.clientapp import ClientApp
+from flwr.common import Context, Message, MetricRecord, RecordDict
+
+app = ClientApp()
+
+@app.train()
+def train(msg: Message, context: Context) -> Message:
+    # Initialize loss history if this is the first round
+    if "metrics" not in context.state:
+        context.state["metrics"] = MetricRecord({"loss_history": []})
+
+    # Train and compute loss
+    loss = ...  # your training logic
+
+    # Append to persisted history
+    context.state["metrics"]["loss_history"].append(loss)
+
+    return Message(content=RecordDict(), reply_to=msg)
+```
+
+The `context.state` `RecordDict` is saved and restored by the runtime between rounds for each node. See the [stateful clients guide](/guides/client-app) for storing model parameters.
+
+## FAQ
+
+<AccordionGroup>
+  <Accordion title="Can I run multiple simulations on the same machine?">
+    Yes, but each simulation is not aware of the other's resource usage. If your simulations use GPUs, set `CUDA_VISIBLE_DEVICES` to give each simulation a dedicated GPU before running `flwr run`.
+  </Accordion>
+
+  <Accordion title="Do client-resources settings restrict actual compute usage?">
+    No. These settings only control the concurrency level (how many `ClientApp` instances run in parallel). They do not hard-cap the CPU or GPU usage of each instance. It is your responsibility to ensure each `ClientApp` can run within the available resources.
+  </Accordion>
+
+  <Accordion title="My ClientApp triggers an out-of-memory error on GPU. What should I do?">
+    Your `num_gpus` setting is likely too low, so too many `ClientApp` instances share a GPU. Try:
+
+    1. Set `client-resources-num-gpus=1` to run a single `ClientApp` per GPU.
+    2. Check VRAM usage with `nvidia-smi`.
+    3. Set `num_gpus` to `1 / (number of ClientApps that fit in VRAM)`.
+  </Accordion>
+
+  <Accordion title="Can I assign different resources to different ClientApp instances?">
+    No. All `ClientApp` instances are assumed to use the same `num_cpus` and `num_gpus`. When setting these values, calibrate for your most resource-intensive `ClientApp` configuration.
+  </Accordion>
+
+  <Accordion title="My ServerApp uses the GPU for centralized evaluation. Is that counted?">
+    No. The Simulation Engine only tracks resources for `ClientApp` instances. If your `ServerApp` uses significant compute or memory, account for that when setting `client-resources-*` to avoid contention.
+  </Accordion>
+</AccordionGroup>

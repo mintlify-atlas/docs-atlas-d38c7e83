@@ -1,0 +1,266 @@
+---
+title: "Building a Server App"
+description: "Learn how to create a Flower ServerApp to orchestrate federated learning rounds using the Grid."
+---
+
+A `ServerApp` orchestrates federated learning by sending messages to `ClientApp` instances running on SuperNodes, collecting their replies, and aggregating results. It runs on the SuperLink.
+
+## Two patterns for ServerApp
+
+<Tabs>
+  <Tab title="@app.main() decorator (recommended)">
+    Use the `@app.main()` decorator when you want full control over the federated learning loop — how many rounds to run, which nodes to sample, what messages to send, and how to aggregate results.
+
+    ```python
+    from flwr.serverapp import Grid, ServerApp
+    from flwr.common import Context
+
+    app = ServerApp()
+
+    @app.main()
+    def main(grid: Grid, context: Context) -> None:
+        # Your FL orchestration logic here
+        ...
+    ```
+  </Tab>
+  <Tab title="server_fn + ServerAppComponents (legacy)">
+    Use `server_fn` with `ServerAppComponents` when migrating from earlier Flower versions or when you want to plug in a strategy with the classic `Server` abstraction.
+
+    ```python
+    from flwr.server import ServerApp, ServerAppComponents, ServerConfig
+    from flwr.server.strategy import FedAvg
+    from flwr.common import Context
+
+    def server_fn(context: Context):
+        strategy = FedAvg()
+        config = ServerConfig(num_rounds=3)
+        return ServerAppComponents(strategy=strategy, config=config)
+
+    app = ServerApp(server_fn=server_fn)
+    ```
+  </Tab>
+</Tabs>
+
+## Building a ServerApp with @app.main()
+
+The quickstart PyTorch example uses the `@app.main()` pattern with a built-in `FedAvg` strategy. Here is the complete `server_app.py`:
+
+<Steps>
+  <Step title="Import Flower and your model">
+    ```python
+    import torch
+    from flwr.app import ArrayRecord, ConfigRecord, Context, MetricRecord
+    from flwr.serverapp import Grid, ServerApp
+    from flwr.serverapp.strategy import FedAvg
+
+    from pytorchexample.task import Net, load_centralized_dataset, test
+    ```
+  </Step>
+
+  <Step title="Create a ServerApp instance">
+    ```python
+    app = ServerApp()
+    ```
+  </Step>
+
+  <Step title="Register the main function">
+    ```python
+    @app.main()
+    def main(grid: Grid, context: Context) -> None:
+        """Main entry point for the ServerApp."""
+
+        # Read run config
+        fraction_evaluate: float = context.run_config["fraction-evaluate"]
+        num_rounds: int = context.run_config["num-server-rounds"]
+        lr: float = context.run_config["learning-rate"]
+
+        # Load global model and wrap as ArrayRecord
+        global_model = Net()
+        arrays = ArrayRecord(global_model.state_dict())
+
+        # Initialize FedAvg strategy
+        strategy = FedAvg(fraction_evaluate=fraction_evaluate)
+
+        # Run FedAvg for `num_rounds`
+        result = strategy.start(
+            grid=grid,
+            initial_arrays=arrays,
+            train_config=ConfigRecord({"lr": lr}),
+            num_rounds=num_rounds,
+            evaluate_fn=global_evaluate,
+        )
+
+        # Save final model to disk
+        print("\nSaving final model to disk...")
+        state_dict = result.arrays.to_torch_state_dict()
+        torch.save(state_dict, "final_model.pt")
+    ```
+
+    The `@app.main()` function receives a `Grid` and a `Context`. The `Grid` is used to send messages to and receive messages from client nodes. The `Context` carries run-level configuration.
+  </Step>
+
+  <Step title="Define a centralized evaluation function (optional)">
+    ```python
+    def global_evaluate(server_round: int, arrays: ArrayRecord) -> MetricRecord:
+        """Evaluate model on central data after each round."""
+
+        model = Net()
+        model.load_state_dict(arrays.to_torch_state_dict())
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        model.to(device)
+
+        test_dataloader = load_centralized_dataset()
+        test_loss, test_acc = test(model, test_dataloader, device)
+
+        return MetricRecord({"accuracy": test_acc, "loss": test_loss})
+    ```
+
+    When passed to `strategy.start()` via `evaluate_fn`, this function is called before round 1 and after every subsequent round with the current global model.
+  </Step>
+</Steps>
+
+## The Grid
+
+The `Grid` object is passed to `@app.main()` and is the primary interface for communicating with client nodes.
+
+```python
+from flwr.serverapp import Grid, ServerApp
+from flwr.common import Context, Message, RecordDict
+from flwr.app import MessageType
+
+app = ServerApp()
+
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    # Get all connected node IDs
+    node_ids = list(grid.get_node_ids())
+
+    # Build a message for each node
+    messages = [
+        Message(
+            content=RecordDict(),
+            message_type=MessageType.TRAIN,
+            dst_node_id=node_id,
+        )
+        for node_id in node_ids
+    ]
+
+    # Send all messages and wait for replies (blocking)
+    replies = grid.send_and_receive(messages, timeout=300)
+
+    for reply in replies:
+        if reply.has_error():
+            print(f"Error from node {reply.metadata.src_node_id}: {reply.error.reason}")
+        else:
+            print(f"Reply from node {reply.metadata.src_node_id}: {reply.content}")
+```
+
+### Key Grid methods
+
+| Method | Description |
+|---|---|
+| `grid.get_node_ids()` | Returns an iterable of all connected SuperNode IDs |
+| `grid.send_and_receive(messages, timeout)` | Sends messages to client nodes and blocks until replies arrive or timeout is reached |
+
+<Note>
+`grid.send_and_receive()` is blocking. It returns when all replies are received or when the `timeout` (in seconds) expires. Nodes that do not respond before the timeout are treated as failures.
+</Note>
+
+## ServerConfig
+
+`ServerConfig` is used in the legacy `server_fn` pattern to configure the number of rounds and a per-round timeout:
+
+```python
+from flwr.server import ServerConfig
+
+config = ServerConfig(
+    num_rounds=10,        # Number of federated learning rounds (default: 1)
+    round_timeout=120.0,  # Seconds to wait per round before timing out (default: None)
+)
+```
+
+## ServerAppComponents
+
+`ServerAppComponents` is a dataclass that bundles the components needed to run a `ServerApp` in legacy mode:
+
+```python
+from flwr.server import ServerApp, ServerAppComponents, ServerConfig
+from flwr.server.strategy import FedAvg
+from flwr.common import Context
+
+def server_fn(context: Context):
+    num_rounds = context.run_config.get("num-server-rounds", 3)
+
+    strategy = FedAvg(
+        fraction_fit=0.5,
+        min_fit_clients=2,
+        min_available_clients=2,
+    )
+    config = ServerConfig(num_rounds=num_rounds)
+
+    return ServerAppComponents(
+        strategy=strategy,
+        config=config,
+    )
+
+app = ServerApp(server_fn=server_fn)
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `server` | `Server \| None` | Custom server implementation. Defaults to `flwr.server.Server`. |
+| `config` | `ServerConfig \| None` | Number of rounds and round timeout. |
+| `strategy` | `Strategy \| None` | Aggregation strategy. Defaults to `FedAvg`. |
+| `client_manager` | `ClientManager \| None` | Controls client sampling. Defaults to `SimpleClientManager`. |
+
+## App lifespan
+
+Use `@app.lifespan()` for one-time setup and teardown (e.g., loading a dataset for centralized evaluation once):
+
+```python
+from flwr.serverapp import ServerApp
+from flwr.common import Context
+
+app = ServerApp()
+
+@app.lifespan()
+def lifespan(context: Context):
+    # One-time setup before the ServerApp starts
+    print("ServerApp starting up")
+
+    yield  # ServerApp is running
+
+    # Cleanup after the ServerApp finishes
+    print("ServerApp shutting down")
+
+@app.main()
+def main(grid, context):
+    ...
+```
+
+## Reading run configuration
+
+Run configuration is set in `pyproject.toml` under `[tool.flwr.app.config]` and accessed from `context.run_config` inside the `ServerApp`:
+
+```toml
+# pyproject.toml
+[tool.flwr.app.config]
+num-server-rounds = 3
+fraction-evaluate = 0.5
+learning-rate = 0.1
+batch-size = 32
+```
+
+```python
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    num_rounds = context.run_config["num-server-rounds"]      # 3
+    fraction_evaluate = context.run_config["fraction-evaluate"]  # 0.5
+    lr = context.run_config["learning-rate"]                   # 0.1
+```
+
+You can also override run config values at launch time:
+
+```bash
+flwr run . --run-config "num-server-rounds=10 learning-rate=0.01"
+```

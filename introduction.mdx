@@ -1,0 +1,99 @@
+---
+title: "Introduction"
+description: "Flower is a friendly federated AI framework for building privacy-preserving machine learning systems that run across any device, with any ML framework."
+---
+
+Flower (`flwr`) is a framework for building federated AI systems. It lets you train models across many clients — phones, servers, embedded devices — without ever moving raw data to a central location. Each client keeps its data local; only model updates travel over the network.
+
+## Why federated learning?
+
+In traditional machine learning, all training data is collected in one place. This creates privacy risks, raises regulatory concerns, and is simply impractical for data that lives on user devices or across organizational boundaries.
+
+Federated learning addresses this by training models where the data already lives:
+
+1. A central server sends the current model to participating clients.
+2. Each client trains on its local data and sends back only the model update — not the raw data.
+3. The server aggregates updates (for example, via weighted averaging) to produce an improved global model.
+4. The process repeats for multiple rounds until the model converges.
+
+<Note>
+Flower supports both simulation (running all clients on one machine) and deployment (running clients on real distributed infrastructure). You can develop and test with simulation, then deploy to production without changing your application code.
+</Note>
+
+## Design principles
+
+Flower was originally built for AI research at the University of Oxford. Its design reflects four core principles:
+
+**Customizable** — Federated learning systems vary widely across use cases. Flower allows a wide range of configurations depending on the needs of each individual use case, from the aggregation strategy to client selection and beyond.
+
+**Extendable** — Many components can be extended and overridden to build new state-of-the-art systems. Flower is designed so researchers can swap in new ideas without rewriting everything else.
+
+**Framework-agnostic** — Flower works with any machine learning framework: PyTorch, TensorFlow, Hugging Face Transformers, PyTorch Lightning, scikit-learn, JAX, XGBoost, CatBoost, MLX, MONAI, fastai, Pandas for federated analytics, or raw NumPy.
+
+**Understandable** — Flower is written with maintainability in mind. The community is encouraged to both read and contribute to the codebase.
+
+## Architecture overview
+
+A Flower federation consists of four main components:
+
+**SuperLink** — The central coordination server. It manages runs, routes messages between the ServerApp and SuperNodes, and exposes the Control API used by the `flwr` CLI. You start it with `flower-superlink`.
+
+**SuperNode** — A node that hosts one or more ClientApps. Each SuperNode connects to the SuperLink, receives tasks, runs the ClientApp on local data, and returns results. You start it with `flower-supernode`.
+
+**ServerApp** — Your server-side logic: which strategy to use, how many rounds to run, how to evaluate the global model. The ServerApp runs inside the SuperLink (or a SuperExec process) and drives the federation.
+
+**ClientApp** — Your client-side logic: how to load data, train the model, and report results. The ClientApp runs inside each SuperNode and handles `train` and `evaluate` messages from the ServerApp.
+
+```
+┌─────────────────────────────┐
+│         SuperLink           │
+│  ┌───────────────────────┐  │
+│  │      ServerApp        │  │
+│  │  (your server logic)  │  │
+│  └───────────────────────┘  │
+└────────────┬────────────────┘
+             │ gRPC / REST
+    ┌────────┴────────┐
+    ▼                 ▼
+┌──────────┐    ┌──────────┐
+│SuperNode │    │SuperNode │  ...
+│┌────────┐│    │┌────────┐│
+││ClientApp││    ││ClientApp││
+│└────────┘│    │└────────┘│
+│ local    │    │ local    │
+│ data     │    │ data     │
+└──────────┘    └──────────┘
+```
+
+<Tip>
+When you run `flwr run .` locally, Flower starts a managed local SuperLink automatically on `127.0.0.1:39093`. You do not need to start the SuperLink manually for local development.
+</Tip>
+
+## Supported frameworks
+
+Flower works with every major ML framework out of the box. A few examples:
+
+- **PyTorch** — neural networks, vision, NLP, LLMs
+- **TensorFlow / Keras** — image classification, time series
+- **Hugging Face Transformers** — federated fine-tuning of language models
+- **scikit-learn** — classical ML on tabular data
+- **XGBoost / CatBoost** — federated gradient boosting
+- **JAX** — research-oriented differentiable programming
+- **Pandas / NumPy** — federated analytics without a neural network
+
+## Where to go next
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Run a real federated learning system with PyTorch in minutes.
+  </Card>
+  <Card title="Installation" icon="download" href="/installation">
+    Install Flower and understand the available extras and CLI tools.
+  </Card>
+  <Card title="Architecture" icon="diagram-project" href="/concepts/architecture">
+    Deep-dive into SuperLink, SuperNode, ServerApp, and ClientApp.
+  </Card>
+  <Card title="Guides" icon="book-open" href="/guides/client-app">
+    Learn how to build, configure, and deploy Flower apps.
+  </Card>
+</Columns>

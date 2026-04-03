@@ -1,0 +1,392 @@
+---
+title: "Docker Deployment"
+description: "Deploy Flower's SuperLink, SuperNodes, and app executors using Docker and Docker Compose."
+---
+
+Flower provides official Docker images for each component of the Deployment Engine. Running Flower in Docker isolates each component, simplifies dependency management, and makes deployments reproducible across machines.
+
+## Available images
+
+| Image | Description |
+|-------|-------------|
+| `flwr/superlink` | The SuperLink server (Fleet API, Control API, ServerAppIo API) |
+| `flwr/supernode` | A SuperNode client that connects to a SuperLink |
+| `flwr/superexec` | Executes a ServerApp or ClientApp (used instead of `flwr/serverapp` / `flwr/clientapp` in process isolation mode) |
+
+All images are published to [Docker Hub](https://hub.docker.com/u/flwr) and versioned to match the `flwr` Python package. Pin the `FLWR_VERSION` to match the version of your Flower app to avoid compatibility issues.
+
+## All-in-one compose setup
+
+The complete Docker Compose setup runs the SuperLink, SuperNodes, and app executors on a single machine. This is useful for development, CI, and small-scale testing.
+
+<Steps>
+  <Step title="Set the environment variables">
+    Set the Flower version and your app directory:
+
+    ```bash
+    export FLWR_VERSION=1.29.0
+    export PROJECT_DIR=/path/to/your/flower-app
+    ```
+  </Step>
+
+  <Step title="Write the compose file">
+    Save the following as `compose.yml` in your project directory. This file starts a SuperLink, two SuperNodes, and the corresponding ServerApp and ClientApp executors (via `flower-superexec`):
+
+    ```yaml compose.yml
+    services:
+      superlink:
+        image: flwr/superlink:${FLWR_VERSION:-1.29.0}
+        command:
+          - --insecure
+          - --isolation
+          - process
+        ports:
+          - 9093:9093
+
+      superexec-serverapp:
+        build:
+          context: ${PROJECT_DIR:-.}
+          dockerfile_inline: |
+            FROM flwr/superexec:${FLWR_VERSION:-1.29.0}
+
+            WORKDIR /app
+            COPY --chown=app:app pyproject.toml .
+            RUN sed -i 's/.*flwr\[simulation\].*//' pyproject.toml \
+              && python -m pip install -U --no-cache-dir .
+
+            ENTRYPOINT ["flower-superexec"]
+        command:
+          - --insecure
+          - --plugin-type
+          - serverapp
+          - --appio-api-address
+          - superlink:9091
+        restart: on-failure:3
+        depends_on:
+          - superlink
+
+      supernode-1:
+        image: flwr/supernode:${FLWR_VERSION:-1.29.0}
+        command:
+          - --insecure
+          - --superlink
+          - superlink:9092
+          - --clientappio-api-address
+          - 0.0.0.0:9094
+          - --isolation
+          - process
+          - --node-config
+          - "partition-id=0 num-partitions=2"
+        depends_on:
+          - superlink
+
+      supernode-2:
+        image: flwr/supernode:${FLWR_VERSION:-1.29.0}
+        command:
+          - --insecure
+          - --superlink
+          - superlink:9092
+          - --clientappio-api-address
+          - 0.0.0.0:9095
+          - --isolation
+          - process
+          - --node-config
+          - "partition-id=1 num-partitions=2"
+        depends_on:
+          - superlink
+
+      superexec-clientapp-1:
+        build:
+          context: ${PROJECT_DIR:-.}
+          dockerfile_inline: |
+            FROM flwr/superexec:${FLWR_VERSION:-1.29.0}
+
+            WORKDIR /app
+            COPY --chown=app:app pyproject.toml .
+            RUN sed -i 's/.*flwr\[simulation\].*//' pyproject.toml \
+              && python -m pip install -U --no-cache-dir .
+
+            ENTRYPOINT ["flower-superexec"]
+        command:
+          - --insecure
+          - --plugin-type
+          - clientapp
+          - --appio-api-address
+          - supernode-1:9094
+        deploy:
+          resources:
+            limits:
+              cpus: "2"
+        stop_signal: SIGINT
+        depends_on:
+          - supernode-1
+
+      superexec-clientapp-2:
+        build:
+          context: ${PROJECT_DIR:-.}
+          dockerfile_inline: |
+            FROM flwr/superexec:${FLWR_VERSION:-1.29.0}
+
+            WORKDIR /app
+            COPY --chown=app:app pyproject.toml .
+            RUN sed -i 's/.*flwr\[simulation\].*//' pyproject.toml \
+              && python -m pip install -U --no-cache-dir .
+
+            ENTRYPOINT ["flower-superexec"]
+        command:
+          - --insecure
+          - --plugin-type
+          - clientapp
+          - --appio-api-address
+          - supernode-2:9095
+        deploy:
+          resources:
+            limits:
+              cpus: "2"
+        stop_signal: SIGINT
+        depends_on:
+          - supernode-2
+    ```
+
+    <Note>
+      The `superexec` containers build from your local app's `pyproject.toml`. Docker installs your app's dependencies into the image at build time. Your app code is received and installed at runtime from the Flower App Bundle (FAB) sent by the SuperLink.
+    </Note>
+  </Step>
+
+  <Step title="Start the stack">
+    From your app directory, bring up all services:
+
+    ```bash
+    docker compose up --build
+    ```
+
+    Docker builds the `superexec` images for your app and starts the full stack. The SuperLink Control API is exposed on port `9093`.
+  </Step>
+
+  <Step title="Configure the SuperLink connection">
+    Add a connection entry in your Flower configuration file (`~/.flwr/config.toml`):
+
+    ```toml
+    [superlink.docker-deployment]
+    address = "127.0.0.1:9093"
+    insecure = true
+    ```
+  </Step>
+
+  <Step title="Submit a run">
+    From your app directory (on the host, not inside the container):
+
+    ```bash
+    flwr run . docker-deployment --stream
+    ```
+  </Step>
+</Steps>
+
+## Distributed setup (server and clients on separate machines)
+
+In a real federated deployment, the SuperLink runs on a server and SuperNodes run on separate client machines. Flower provides separate compose files for the server and client sides.
+
+### Server compose file
+
+On the server machine, run the SuperLink and ServerApp executor. This example enables TLS:
+
+```yaml server/compose.yml
+services:
+  superlink:
+    image: flwr/superlink:${FLWR_VERSION:-1.29.0}
+    command:
+      - --isolation
+      - process
+      - --ssl-ca-certfile=certificates/ca.crt
+      - --ssl-certfile=certificates/server.pem
+      - --ssl-keyfile=certificates/server.key
+      - --database=state/state.db
+    volumes:
+      - ./state/:/app/state/:rw
+    secrets:
+      - source: superlink-ca-certfile
+        target: /app/certificates/ca.crt
+      - source: superlink-certfile
+        target: /app/certificates/server.pem
+      - source: superlink-keyfile
+        target: /app/certificates/server.key
+    ports:
+      - 9092:9092
+      - 9093:9093
+
+  superexec-serverapp:
+    build:
+      context: ${PROJECT_DIR:-.}
+      dockerfile_inline: |
+        FROM flwr/superexec:${FLWR_VERSION:-1.29.0}
+
+        WORKDIR /app
+        COPY --chown=app:app pyproject.toml .
+        RUN sed -i 's/.*flwr\[simulation\].*//' pyproject.toml \
+          && python -m pip install -U --no-cache-dir .
+
+        ENTRYPOINT ["flower-superexec"]
+    command:
+      - --insecure
+      - --plugin-type
+      - serverapp
+      - --appio-api-address
+      - superlink:9091
+    depends_on:
+      - superlink
+
+secrets:
+  superlink-ca-certfile:
+    file: ../superlink-certificates/ca.crt
+  superlink-certfile:
+    file: ../superlink-certificates/server.pem
+  superlink-keyfile:
+    file: ../superlink-certificates/server.key
+```
+
+### Client compose file
+
+On each client machine, run SuperNodes and their ClientApp executors. Set `SUPERLINK_IP` to the public IP or hostname of your server:
+
+```yaml client/compose.yml
+services:
+  supernode-1:
+    image: flwr/supernode:${FLWR_VERSION:-1.29.0}
+    command:
+      - --superlink
+      - ${SUPERLINK_IP:-127.0.0.1}:9092
+      - --clientappio-api-address
+      - 0.0.0.0:9094
+      - --isolation
+      - process
+      - --node-config
+      - "partition-id=0 num-partitions=2"
+      - --root-certificates
+      - certificates/superlink-ca.crt
+    secrets:
+      - source: superlink-ca-certfile
+        target: /app/certificates/superlink-ca.crt
+
+  supernode-2:
+    image: flwr/supernode:${FLWR_VERSION:-1.29.0}
+    command:
+      - --superlink
+      - ${SUPERLINK_IP:-127.0.0.1}:9092
+      - --clientappio-api-address
+      - 0.0.0.0:9095
+      - --isolation
+      - process
+      - --node-config
+      - "partition-id=1 num-partitions=2"
+      - --root-certificates
+      - certificates/superlink-ca.crt
+    secrets:
+      - source: superlink-ca-certfile
+        target: /app/certificates/superlink-ca.crt
+
+  superexec-clientapp-1:
+    build:
+      context: ${PROJECT_DIR:-.}
+      dockerfile_inline: |
+        FROM flwr/superexec:${FLWR_VERSION:-1.29.0}
+
+        WORKDIR /app
+        COPY --chown=app:app pyproject.toml .
+        RUN sed -i 's/.*flwr\[simulation\].*//' pyproject.toml \
+          && python -m pip install -U --no-cache-dir .
+
+        ENTRYPOINT ["flower-superexec"]
+    command:
+      - --insecure
+      - --plugin-type
+      - clientapp
+      - --appio-api-address
+      - supernode-1:9094
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+    stop_signal: SIGINT
+    depends_on:
+      - supernode-1
+
+  superexec-clientapp-2:
+    build:
+      context: ${PROJECT_DIR:-.}
+      dockerfile_inline: |
+        FROM flwr/superexec:${FLWR_VERSION:-1.29.0}
+
+        WORKDIR /app
+        COPY --chown=app:app pyproject.toml .
+        RUN sed -i 's/.*flwr\[simulation\].*//' pyproject.toml \
+          && python -m pip install -U --no-cache-dir .
+
+        ENTRYPOINT ["flower-superexec"]
+    command:
+      - --insecure
+      - --plugin-type
+      - clientapp
+      - --appio-api-address
+      - supernode-2:9095
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+    stop_signal: SIGINT
+    depends_on:
+      - supernode-2
+
+secrets:
+  superlink-ca-certfile:
+    file: ../superlink-certificates/ca.crt
+```
+
+Start the client stack:
+
+```bash
+SUPERLINK_IP=<SERVER_PUBLIC_IP> docker compose up --build
+```
+
+## Container networking
+
+Docker Compose creates a shared network for all services in the same `compose.yml`. Services reference each other by their service name (e.g., `superlink:9092`). No additional network configuration is needed within a single compose file.
+
+For the distributed setup, ports `9092` and `9093` on the server must be reachable from client machines. Ensure your firewall rules allow inbound TCP traffic on those ports.
+
+## Mounting client data
+
+To make local data available inside a SuperNode or ClientApp container, add a `volumes` entry to the service:
+
+```yaml
+supernode-1:
+  image: flwr/supernode:${FLWR_VERSION:-1.29.0}
+  volumes:
+    - /path/to/client-data:/data:ro
+  command:
+    - --insecure
+    - --superlink
+    - superlink:9092
+    - --clientappio-api-address
+    - 0.0.0.0:9094
+    - --isolation
+    - process
+    - --node-config
+    - "data-dir=/data"
+```
+
+Your `ClientApp` can then read from `/data` inside the container, with the path passed via `--node-config`.
+
+## Enabling TLS in Docker
+
+To enable TLS in the all-in-one setup, use the `with-tls.yml` override file alongside the base `compose.yml`:
+
+```bash
+docker compose -f compose.yml -f with-tls.yml up --build
+```
+
+The `with-tls.yml` override replaces the `--insecure` flag on the SuperLink with `--ssl-*` certificate flags, and adds `--root-certificates` to each SuperNode. See [TLS & Authentication](/deployment/tls-authentication) for certificate requirements and full configuration details.
+
+## Next steps
+
+- [TLS & Authentication](/deployment/tls-authentication) — Secure your Docker deployment with TLS and SuperNode authentication
+- [Cloud Deployment](/deployment/cloud) — Run Flower containers on GCP or Azure with Kubernetes

@@ -1,0 +1,209 @@
+---
+title: "Strategies"
+description: "The Strategy abstraction in Flower, its key methods, all built-in strategies, and how to implement a custom strategy."
+---
+
+A **strategy** is the federated learning algorithm that runs inside the `ServerApp`. It controls every decision the server makes: which clients participate in each round, what instructions they receive, and how their updates are combined into a new global model.
+
+All strategies—built-in and custom—implement the same abstract base class `flwr.server.strategy.Strategy`, which means user-defined strategies have exactly the same power and flexibility as the built-in ones.
+
+## The `Strategy` base class
+
+The `Strategy` ABC is defined in `framework/py/flwr/server/strategy/strategy.py` and requires implementations of six abstract methods:
+
+```python
+from abc import ABC, abstractmethod
+from flwr.common import EvaluateIns, EvaluateRes, FitIns, FitRes, Parameters, Scalar
+from flwr.server.client_manager import ClientManager
+from flwr.server.client_proxy import ClientProxy
+
+
+class Strategy(ABC):
+    """Abstract base class for server strategy implementations."""
+
+    @abstractmethod
+    def initialize_parameters(
+        self, client_manager: ClientManager
+    ) -> Parameters | None:
+        """Initialize the (global) model parameters."""
+
+    @abstractmethod
+    def configure_fit(
+        self,
+        server_round: int,
+        parameters: Parameters,
+        client_manager: ClientManager,
+    ) -> list[tuple[ClientProxy, FitIns]]:
+        """Configure the next round of training."""
+
+    @abstractmethod
+    def aggregate_fit(
+        self,
+        server_round: int,
+        results: list[tuple[ClientProxy, FitRes]],
+        failures: list[tuple[ClientProxy, FitRes] | BaseException],
+    ) -> tuple[Parameters | None, dict[str, Scalar]]:
+        """Aggregate training results."""
+
+    @abstractmethod
+    def configure_evaluate(
+        self,
+        server_round: int,
+        parameters: Parameters,
+        client_manager: ClientManager,
+    ) -> list[tuple[ClientProxy, EvaluateIns]]:
+        """Configure the next round of evaluation."""
+
+    @abstractmethod
+    def aggregate_evaluate(
+        self,
+        server_round: int,
+        results: list[tuple[ClientProxy, EvaluateRes]],
+        failures: list[tuple[ClientProxy, EvaluateRes] | BaseException],
+    ) -> tuple[float | None, dict[str, Scalar]]:
+        """Aggregate evaluation results."""
+
+    @abstractmethod
+    def evaluate(
+        self, server_round: int, parameters: Parameters
+    ) -> tuple[float, dict[str, Scalar]] | None:
+        """Evaluate the current model parameters (server-side)."""
+```
+
+### Key method responsibilities
+
+**`initialize_parameters`** — Called once before the first round. Returns initial global model parameters, or `None` to request parameters from a client.
+
+**`configure_fit`** — Called at the start of each training round. Samples clients from the `ClientManager` and returns a list of `(ClientProxy, FitIns)` pairs. Each `FitIns` contains the current global parameters and a config dict. A client only participates if it appears in this list.
+
+**`aggregate_fit`** — Called after clients return their training updates. Receives a list of `(ClientProxy, FitRes)` pairs for successful clients and a `failures` list for clients that dropped out or errored. Returns the new global parameters and aggregated metrics, or `(None, {})` to skip the update.
+
+**`configure_evaluate`** — Same structure as `configure_fit`, but for evaluation rounds. Returns `(ClientProxy, EvaluateIns)` pairs. Return an empty list to skip federated evaluation for a round.
+
+**`aggregate_evaluate`** — Aggregates evaluation results from clients. Returns a single loss value and a metrics dict, or `(None, {})` if aggregation is not possible.
+
+**`evaluate`** — Optional server-side (centralized) evaluation. Called by the server framework after parameter aggregation. Most strategies delegate to a user-supplied `evaluate_fn`.
+
+## Implementing a custom strategy
+
+The simplest way to customize behavior is to subclass an existing strategy (e.g., `FedAvg`) and override only the methods you want to change. For full control, subclass `Strategy` directly:
+
+```python
+from flwr.server.strategy import Strategy
+from flwr.common import Parameters, Scalar, FitIns, FitRes, EvaluateIns, EvaluateRes
+from flwr.server.client_manager import ClientManager
+from flwr.server.client_proxy import ClientProxy
+
+
+class SotaStrategy(Strategy):
+
+    def initialize_parameters(self, client_manager):
+        return None  # Request parameters from a client
+
+    def configure_fit(self, server_round, parameters, client_manager):
+        # Sample all available clients
+        clients = client_manager.sample(
+            num_clients=client_manager.num_available(),
+            min_num_clients=2,
+        )
+        fit_ins = FitIns(parameters, {"server_round": server_round})
+        return [(client, fit_ins) for client in clients]
+
+    def aggregate_fit(self, server_round, results, failures):
+        if not results:
+            return None, {}
+        # Weighted average by number of examples
+        total_examples = sum(fit_res.num_examples for _, fit_res in results)
+        # ... aggregation logic ...
+        return aggregated_parameters, {}
+
+    def configure_evaluate(self, server_round, parameters, client_manager):
+        return []  # Skip federated evaluation
+
+    def aggregate_evaluate(self, server_round, results, failures):
+        return None, {}
+
+    def evaluate(self, server_round, parameters):
+        return None  # No server-side evaluation
+```
+
+<Tip>
+Override `configure_fit` to implement custom client selection logic, such as selecting clients based on data size, availability history, or fairness criteria.
+</Tip>
+
+## Built-in strategies
+
+<Tabs>
+  <Tab title="Core aggregation">
+    | Strategy | Description |
+    |----------|-------------|
+    | `FedAvg` | Federated Averaging ([McMahan et al., 2017](https://arxiv.org/abs/1602.05629)). Aggregates client updates using a weighted average by number of training examples. The baseline strategy for most FL workloads. |
+    | `FedAvgM` | FedAvg with server-side momentum. Applies a momentum term to the server update before aggregation, which can improve convergence speed. |
+    | `FedOpt` | Generic federated optimization ([Reddi et al., 2020](https://arxiv.org/abs/2003.00295)). A generalized framework that applies a server-side optimizer (SGD, Adam, Adagrad, Yogi) to the aggregated pseudo-gradient. |
+    | `FedAdagrad` | FedOpt with server-side Adagrad optimizer. Adapts the server learning rate per parameter using accumulated squared gradients. |
+    | `FedAdam` | FedOpt with server-side Adam optimizer. Combines momentum and adaptive learning rates on the server side. |
+    | `FedYogi` | FedOpt with server-side Yogi optimizer. Similar to Adam but with a different update rule that controls the increase in effective learning rate. |
+    | `FedProx` | Adds a proximal term to each client's local objective to limit how far local updates deviate from the global model, improving stability under system and statistical heterogeneity. |
+    | `FedMedian` | Uses coordinate-wise median instead of weighted average for aggregation, providing some robustness to outliers. |
+    | `FedTrimmedAvg` | Trims a fraction of the highest and lowest updates before averaging, providing robustness to outliers without full Byzantine tolerance. |
+    | `QFedAvg` | Communication-efficient federated learning ([Li et al., 2019](https://arxiv.org/abs/1905.10497)). Prioritizes clients with higher loss to improve fairness across heterogeneous data distributions. |
+    | `FaultTolerantFedAvg` | Variant of FedAvg that is more tolerant of client failures. |
+  </Tab>
+  <Tab title="XGBoost">
+    | Strategy | Description |
+    |----------|-------------|
+    | `FedXgbBagging` | Federated XGBoost using bagging. Each client trains a local XGBoost model; the server combines them into an ensemble. |
+    | `FedXgbCyclic` | Federated XGBoost using cyclic aggregation. Clients are selected in a round-robin fashion so each adds trees to a shared model sequentially. |
+    | `FedXgbNnAvg` | Federated XGBoost with neural network averaging. Combines XGBoost tree models with neural network-style parameter averaging. |
+  </Tab>
+  <Tab title="Byzantine-robust">
+    | Strategy | Description |
+    |----------|-------------|
+    | `Krum` | [Blanchard et al., 2017](https://arxiv.org/abs/1703.02757). Selects the client update that is most similar to its nearest neighbors, discarding updates likely submitted by Byzantine (malicious) clients. |
+    | `Bulyan` | [El Mhamdi et al., 2018](https://arxiv.org/abs/1802.07927). Combines multi-Krum selection with a trimmed mean aggregation step for stronger Byzantine resilience. |
+  </Tab>
+  <Tab title="Differential privacy">
+    | Strategy | Description |
+    |----------|-------------|
+    | `DPFedAvgFixed` | Legacy DP wrapper around FedAvg with fixed clipping. Prefer `DifferentialPrivacyServerSideFixedClipping`. |
+    | `DPFedAvgAdaptive` | Legacy DP wrapper around FedAvg with adaptive clipping. Prefer `DifferentialPrivacyServerSideAdaptiveClipping`. |
+    | `DifferentialPrivacyServerSideFixedClipping` | Server-side DP wrapper with a fixed clipping norm. Clips client updates on the server and adds Gaussian noise to the aggregated model. Wraps any existing strategy. |
+    | `DifferentialPrivacyServerSideAdaptiveClipping` | Server-side DP wrapper with adaptive clipping. Adjusts the clipping norm each round using a geometric update targeting a quantile of the update norm distribution. |
+    | `DifferentialPrivacyClientSideFixedClipping` | Client-side DP wrapper with fixed clipping. Expects clients to use `fixedclipping_mod`; server adds Gaussian noise after aggregation. |
+    | `DifferentialPrivacyClientSideAdaptiveClipping` | Client-side DP wrapper with adaptive clipping. Expects clients to use `adaptiveclipping_mod`; server adds Gaussian noise and updates the clipping norm. |
+
+    See [Privacy & Security](/concepts/privacy-security) for a full explanation of the DP wrappers.
+  </Tab>
+</Tabs>
+
+## Choosing a strategy
+
+<AccordionGroup>
+  <Accordion title="I want to get started quickly">
+    Use `FedAvg`. It is the baseline federated learning algorithm and works well for most initial experiments.
+
+    ```python
+    from flwr.server.strategy import FedAvg
+
+    strategy = FedAvg(
+        fraction_fit=0.1,
+        fraction_evaluate=0.05,
+        min_fit_clients=10,
+        min_evaluate_clients=5,
+        min_available_clients=10,
+    )
+    ```
+  </Accordion>
+  <Accordion title="My clients have very different data distributions (non-IID)">
+    Consider `FedProx`, which penalizes large local updates and improves convergence under statistical heterogeneity. `FedOpt`-based strategies (`FedAdam`, `FedAdagrad`, `FedYogi`) often also perform better than vanilla `FedAvg` in heterogeneous settings.
+  </Accordion>
+  <Accordion title="I need to defend against malicious clients">
+    Use `Krum` or `Bulyan`. Both are Byzantine-robust strategies that can tolerate a bounded fraction of clients submitting adversarial updates. Note that these strategies assume you can bound the number of malicious clients.
+  </Accordion>
+  <Accordion title="I need privacy guarantees">
+    Wrap any existing strategy with a `DifferentialPrivacy*` wrapper. The server-side variants (`DifferentialPrivacyServerSideFixedClipping`, `DifferentialPrivacyServerSideAdaptiveClipping`) require no changes to the client. The client-side variants require adding `fixedclipping_mod` or `adaptiveclipping_mod` to the `ClientApp`.
+  </Accordion>
+  <Accordion title="I am training gradient-boosted trees, not neural networks">
+    Use `FedXgbBagging`, `FedXgbCyclic`, or `FedXgbNnAvg`, which are designed for federated XGBoost workloads.
+  </Accordion>
+</AccordionGroup>

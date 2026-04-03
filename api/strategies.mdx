@@ -1,0 +1,480 @@
+---
+title: "Strategy Reference"
+description: "Reference for the Strategy abstract base class and all built-in aggregation strategies in flwr.server.strategy."
+---
+
+The `flwr.server.strategy` module provides the classic `Strategy` interface and a library of built-in implementations. This is the strategy API used with `ServerAppComponents` and the legacy `server_fn` pattern.
+
+<Note>
+Flower also provides a newer message-based strategy API in `flwr.serverapp.strategy`. That API uses `configure_train`, `aggregate_train`, `configure_evaluate`, and `aggregate_evaluate` with `Message` and `ArrayRecord` types, and is the recommended approach when using `@app.main()`. See the [Building a Server App](/guides/server-app) guide for examples.
+</Note>
+
+## Module exports
+
+```python
+from flwr.server.strategy import (
+    Strategy,
+    FedAvg,
+    FedProx,
+    FedAvgM,
+    FedOpt,
+    FedAdagrad,
+    FedAdam,
+    FedYogi,
+    FedMedian,
+    FedTrimmedAvg,
+    FaultTolerantFedAvg,
+    Bulyan,
+    Krum,
+    QFedAvg,
+    DifferentialPrivacyClientSideFixedClipping,
+    DifferentialPrivacyClientSideAdaptiveClipping,
+    DifferentialPrivacyServerSideFixedClipping,
+    DifferentialPrivacyServerSideAdaptiveClipping,
+    DPFedAvgFixed,
+    DPFedAvgAdaptive,
+    FedXgbBagging,
+    FedXgbCyclic,
+    FedXgbNnAvg,
+    FedAvgAndroid,
+)
+```
+
+---
+
+## Strategy (abstract base class)
+
+`flwr.server.strategy.Strategy` is the interface all strategies must implement.
+
+```python
+from flwr.server.strategy import Strategy
+```
+
+### Abstract methods
+
+#### `initialize_parameters`
+
+```python
+@abstractmethod
+def initialize_parameters(
+    self, client_manager: ClientManager
+) -> Parameters | None
+```
+
+Called once before training begins. Return a `Parameters` object to use as the initial global model, or `None` to request parameters from a random client.
+
+#### `configure_fit`
+
+```python
+@abstractmethod
+def configure_fit(
+    self,
+    server_round: int,
+    parameters: Parameters,
+    client_manager: ClientManager,
+) -> list[tuple[ClientProxy, FitIns]]
+```
+
+Select clients and produce per-client `FitIns` for each training round.
+
+<ParamField path="server_round" type="int">
+  Current FL round number (1-indexed).
+</ParamField>
+
+<ParamField path="parameters" type="Parameters">
+  Current global model parameters.
+</ParamField>
+
+<ParamField path="client_manager" type="ClientManager">
+  Holds all currently connected clients.
+</ParamField>
+
+Returns a list of `(ClientProxy, FitIns)` pairs. Clients absent from this list do not participate in the round.
+
+#### `aggregate_fit`
+
+```python
+@abstractmethod
+def aggregate_fit(
+    self,
+    server_round: int,
+    results: list[tuple[ClientProxy, FitRes]],
+    failures: list[tuple[ClientProxy, FitRes] | BaseException],
+) -> tuple[Parameters | None, dict[str, Scalar]]
+```
+
+Aggregate client training results. Return `(None, {})` to skip updating global parameters.
+
+#### `configure_evaluate`
+
+```python
+@abstractmethod
+def configure_evaluate(
+    self,
+    server_round: int,
+    parameters: Parameters,
+    client_manager: ClientManager,
+) -> list[tuple[ClientProxy, EvaluateIns]]
+```
+
+Select clients and produce per-client `EvaluateIns` for each evaluation round. Return an empty list to skip federated evaluation.
+
+#### `aggregate_evaluate`
+
+```python
+@abstractmethod
+def aggregate_evaluate(
+    self,
+    server_round: int,
+    results: list[tuple[ClientProxy, EvaluateRes]],
+    failures: list[tuple[ClientProxy, EvaluateRes] | BaseException],
+) -> tuple[float | None, dict[str, Scalar]]
+```
+
+Aggregate client evaluation results. Returns `(aggregated_loss, metrics)`.
+
+#### `evaluate`
+
+```python
+@abstractmethod
+def evaluate(
+    self,
+    server_round: int,
+    parameters: Parameters,
+) -> tuple[float, dict[str, Scalar]] | None
+```
+
+Optional centralized (server-side) evaluation of global parameters. Return `None` to skip.
+
+---
+
+## Strategy table
+
+| Strategy | Description |
+|---|---|
+| `FedAvg` | Federated Averaging — weighted average of client updates |
+| `FedProx` | FedAvg with a proximal regularization term sent to clients |
+| `FedAvgM` | FedAvg with server-side momentum |
+| `FedOpt` | Server-side adaptive optimization (generic) |
+| `FedAdagrad` | Server-side Adagrad optimizer |
+| `FedAdam` | Server-side Adam optimizer |
+| `FedYogi` | Server-side Yogi optimizer |
+| `FedMedian` | Coordinate-wise median aggregation |
+| `FedTrimmedAvg` | Trimmed mean — discards extreme updates |
+| `FaultTolerantFedAvg` | FedAvg tolerant of client drop-out |
+| `Bulyan` | Byzantine-robust aggregation using Bulyan |
+| `Krum` | Byzantine-robust aggregation using Krum / Multi-Krum |
+| `QFedAvg` | q-FedAvg for fairness-aware aggregation |
+| `DifferentialPrivacyClientSideFixedClipping` | DP wrapper with client-side fixed gradient clipping |
+| `DifferentialPrivacyClientSideAdaptiveClipping` | DP wrapper with client-side adaptive clipping |
+| `DifferentialPrivacyServerSideFixedClipping` | DP wrapper with server-side fixed clipping |
+| `DifferentialPrivacyServerSideAdaptiveClipping` | DP wrapper with server-side adaptive clipping |
+| `DPFedAvgFixed` | Deprecated DP-FedAvg with fixed clipping |
+| `DPFedAvgAdaptive` | Deprecated DP-FedAvg with adaptive clipping |
+| `FedXgbBagging` | XGBoost federated bagging |
+| `FedXgbCyclic` | XGBoost cyclic training |
+| `FedXgbNnAvg` | XGBoost neural network aggregation |
+| `FedAvgAndroid` | FedAvg variant for Android on-device training |
+
+---
+
+## FedAvg
+
+`flwr.server.strategy.FedAvg` — Federated Averaging ([McMahan et al., 2016](https://arxiv.org/abs/1602.05629)).
+
+### Constructor
+
+```python
+FedAvg(
+    *,
+    fraction_fit: float = 1.0,
+    fraction_evaluate: float = 1.0,
+    min_fit_clients: int = 2,
+    min_evaluate_clients: int = 2,
+    min_available_clients: int = 2,
+    evaluate_fn: Callable[[int, NDArrays, dict[str, Scalar]], tuple[float, dict[str, Scalar]] | None] | None = None,
+    on_fit_config_fn: Callable[[int], dict[str, Scalar]] | None = None,
+    on_evaluate_config_fn: Callable[[int], dict[str, Scalar]] | None = None,
+    accept_failures: bool = True,
+    initial_parameters: Parameters | None = None,
+    fit_metrics_aggregation_fn: MetricsAggregationFn | None = None,
+    evaluate_metrics_aggregation_fn: MetricsAggregationFn | None = None,
+    inplace: bool = True,
+)
+```
+
+<ParamField path="fraction_fit" type="float" default="1.0">
+  Fraction of available clients sampled for training each round. Actual count is `max(int(available * fraction_fit), min_fit_clients)`.
+</ParamField>
+
+<ParamField path="fraction_evaluate" type="float" default="1.0">
+  Fraction of available clients sampled for evaluation each round.
+</ParamField>
+
+<ParamField path="min_fit_clients" type="int" default="2">
+  Minimum number of clients that must participate in each training round.
+</ParamField>
+
+<ParamField path="min_evaluate_clients" type="int" default="2">
+  Minimum number of clients that must participate in each evaluation round.
+</ParamField>
+
+<ParamField path="min_available_clients" type="int" default="2">
+  Minimum number of clients that must be connected before a round can start.
+</ParamField>
+
+<ParamField path="evaluate_fn" type="Callable | None" default="None">
+  Optional server-side evaluation function. Signature: `(server_round: int, parameters: NDArrays, config: dict) -> (loss, metrics) | None`.
+</ParamField>
+
+<ParamField path="on_fit_config_fn" type="Callable[[int], dict[str, Scalar]] | None" default="None">
+  Called each round to produce the `config` dict sent to clients in `FitIns`. Receives the round number.
+</ParamField>
+
+<ParamField path="on_evaluate_config_fn" type="Callable[[int], dict[str, Scalar]] | None" default="None">
+  Called each round to produce the `config` dict sent to clients in `EvaluateIns`.
+</ParamField>
+
+<ParamField path="accept_failures" type="bool" default="True">
+  Whether to proceed with aggregation even if some clients fail. When `False`, a round with any failure returns `(None, {})`.
+</ParamField>
+
+<ParamField path="initial_parameters" type="Parameters | None" default="None">
+  Initial global parameters. When set, the server skips requesting parameters from a client.
+</ParamField>
+
+<ParamField path="fit_metrics_aggregation_fn" type="MetricsAggregationFn | None" default="None">
+  Function to aggregate per-client fit metrics. Signature: `(list[(num_examples, metrics)]) -> metrics`.
+</ParamField>
+
+<ParamField path="evaluate_metrics_aggregation_fn" type="MetricsAggregationFn | None" default="None">
+  Function to aggregate per-client evaluate metrics.
+</ParamField>
+
+<ParamField path="inplace" type="bool" default="True">
+  Enable in-place weighted averaging of model updates for improved memory efficiency.
+</ParamField>
+
+---
+
+## FedProx
+
+`flwr.server.strategy.FedProx` — Federated Optimization ([Li et al., 2018](https://arxiv.org/abs/1812.06127)).
+
+Extends `FedAvg` by sending a proximal term `proximal_mu` to clients via the fit config. Clients must add the proximal term to their local loss:
+
+```
+loss = criterion(output, labels) + (proximal_mu / 2) * ||w - w_global||²
+```
+
+### Constructor
+
+All `FedAvg` parameters plus:
+
+<ParamField path="proximal_mu" type="float" required>
+  Weight of the proximal regularization term. A value of `0.0` is equivalent to `FedAvg`. Higher values force client parameters to stay closer to the global parameters.
+</ParamField>
+
+---
+
+## FedAvgM
+
+`flwr.server.strategy.FedAvgM` — FedAvg with server momentum.
+
+Adds a momentum term to the server-side parameter update:
+
+```
+v_{t+1} = β · v_t + Δ_t
+w_{t+1} = w_t - v_{t+1}
+```
+
+### Additional constructor parameters
+
+<ParamField path="server_learning_rate" type="float" default="1.0">
+  Server-side learning rate applied to the aggregated update.
+</ParamField>
+
+<ParamField path="server_momentum" type="float" default="0.0">
+  Momentum factor β. Set between 0 and 1.
+</ParamField>
+
+---
+
+## FedOpt / FedAdagrad / FedAdam / FedYogi
+
+These strategies implement server-side adaptive optimization ([Reddi et al., 2020](https://arxiv.org/abs/2003.00295)).
+
+`FedOpt` is the base; `FedAdagrad`, `FedAdam`, and `FedYogi` inherit from it.
+
+### Shared additional constructor parameters
+
+<ParamField path="eta" type="float" default="1e-1">
+  Server-side learning rate (η).
+</ParamField>
+
+<ParamField path="eta_l" type="float" default="1e-1">
+  Client-side learning rate (η_l).
+</ParamField>
+
+<ParamField path="beta_1" type="float" default="0.9">
+  First moment decay (Adam / Yogi only).
+</ParamField>
+
+<ParamField path="beta_2" type="float" default="0.99">
+  Second moment decay (Adam / Yogi only).
+</ParamField>
+
+<ParamField path="tau" type="float" default="1e-9">
+  Controls update adaptivity (prevents division by zero).
+</ParamField>
+
+---
+
+## FedMedian
+
+`flwr.server.strategy.FedMedian` — coordinate-wise median aggregation. More robust to outlier updates than FedAvg but more expensive.
+
+Accepts all `FedAvg` constructor parameters.
+
+---
+
+## FedTrimmedAvg
+
+`flwr.server.strategy.FedTrimmedAvg` — trimmed mean aggregation. Discards the top and bottom fraction of client updates per coordinate.
+
+### Additional constructor parameters
+
+<ParamField path="beta" type="float" default="0.2">
+  Fraction of clients to trim from each end before averaging (0 < β < 0.5).
+</ParamField>
+
+---
+
+## Bulyan
+
+`flwr.server.strategy.Bulyan` — Byzantine-robust aggregation using the Bulyan algorithm.
+
+Bulyan first selects a set of "safe" updates using Multi-Krum, then applies coordinate-wise trimmed mean to the selected updates.
+
+### Constructor
+
+All `FedAvg` parameters plus:
+
+<ParamField path="num_malicious_clients" type="int" default="0">
+  Upper bound on the number of Byzantine (malicious) clients.
+</ParamField>
+
+<ParamField path="to_keep" type="int" default="None">
+  Number of updates retained after the initial selection step. Must satisfy `to_keep >= 2 * num_malicious_clients + 3`.
+</ParamField>
+
+---
+
+## Krum
+
+`flwr.server.strategy.Krum` — Byzantine-robust single-Krum aggregation. Selects the client update closest (in Euclidean distance) to its neighbours.
+
+### Constructor
+
+All `FedAvg` parameters plus:
+
+<ParamField path="num_malicious_clients" type="int" default="0">
+  Upper bound on the number of Byzantine clients.
+</ParamField>
+
+<ParamField path="num_clients_to_keep" type="int" default="0">
+  Number of clients to select using Multi-Krum. When `0`, uses single Krum (select only 1).
+</ParamField>
+
+---
+
+## Differential Privacy wrappers
+
+These classes wrap an existing strategy to add differential privacy noise and clipping.
+
+### DifferentialPrivacyClientSideFixedClipping
+
+```python
+DifferentialPrivacyClientSideFixedClipping(
+    strategy: Strategy,
+    noise_multiplier: float,
+    clipping_norm: float,
+    num_sampled_clients: int,
+)
+```
+
+<ParamField path="strategy" type="Strategy">
+  The underlying strategy to wrap (e.g., `FedAvg`).
+</ParamField>
+
+<ParamField path="noise_multiplier" type="float">
+  Ratio of Gaussian noise standard deviation to the clipping norm. Higher values give stronger privacy.
+</ParamField>
+
+<ParamField path="clipping_norm" type="float">
+  Fixed L2 norm threshold for gradient clipping. Applied on the client side.
+</ParamField>
+
+<ParamField path="num_sampled_clients" type="int">
+  Number of clients sampled each round (used for privacy accounting).
+</ParamField>
+
+### DifferentialPrivacyClientSideAdaptiveClipping
+
+Same as above but with adaptive clipping: the clipping norm is adjusted each round based on client-reported gradient norms.
+
+### DifferentialPrivacyServerSideFixedClipping
+
+Applies clipping and noise addition on the server side after aggregation. Accepts the same parameters as `DifferentialPrivacyClientSideFixedClipping`.
+
+### DifferentialPrivacyServerSideAdaptiveClipping
+
+Server-side adaptive DP clipping.
+
+---
+
+## XGBoost strategies
+
+### FedXgbBagging
+
+`flwr.server.strategy.FedXgbBagging` — Federated XGBoost using bagging aggregation. Each client trains on its local data partition and the server aggregates the resulting trees.
+
+### FedXgbCyclic
+
+`flwr.server.strategy.FedXgbCyclic` — Federated XGBoost with cyclic training. Clients train sequentially rather than in parallel.
+
+### FedXgbNnAvg
+
+`flwr.server.strategy.FedXgbNnAvg` — Aggregates XGBoost models using a neural network averaging approach.
+
+---
+
+## FaultTolerantFedAvg
+
+`flwr.server.strategy.FaultTolerantFedAvg` — FedAvg variant that allows rounds to proceed even when fewer clients than expected respond.
+
+### Additional constructor parameters
+
+<ParamField path="min_completion_rate_fit" type="float" default="0.5">
+  Minimum fraction of selected clients that must return a fit result for the round to proceed.
+</ParamField>
+
+<ParamField path="min_completion_rate_evaluate" type="float" default="0.5">
+  Minimum fraction of selected clients that must return an evaluate result.
+</ParamField>
+
+---
+
+## QFedAvg
+
+`flwr.server.strategy.QFedAvg` — q-FedAvg for fairness-aware federated learning ([Li et al., 2019](https://arxiv.org/abs/1905.10497)).
+
+### Additional constructor parameters
+
+<ParamField path="q_param" type="float" default="0.2">
+  Fairness parameter q. Higher values assign more weight to clients with higher loss, improving uniformity across clients.
+</ParamField>
+
+<ParamField path="qffl_learning_rate" type="float" default="0.1">
+  Learning rate used in the q-FedAvg update rule.
+</ParamField>

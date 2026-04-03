@@ -1,0 +1,470 @@
+---
+title: "CLI Reference"
+description: "Complete reference for the flwr command line interface and server-side entry points flower-superlink, flower-supernode, and flower-superexec."
+---
+
+The Flower CLI provides commands for creating, running, and managing Flower apps and federations.
+
+```bash
+flwr [OPTIONS] COMMAND [ARGS]...
+```
+
+Global options:
+
+| Option | Description |
+|---|---|
+| `-V`, `--version` | Show the installed Flower version and exit. |
+| `-h`, `--help` | Show help and exit. |
+
+---
+
+## flwr new
+
+Create a new Flower app from a template hosted on Flower Hub.
+
+```bash
+flwr new [@account/app_name[==x.y.z]]
+```
+
+Without an argument, `flwr new` fetches a list of recommended apps from Flower Hub and prompts you to select one.
+
+### Arguments
+
+| Argument | Description |
+|---|---|
+| `app_spec` | App specifier in the format `@account_name/app_name` or `@account_name/app_name==x.y.z`. Version is optional and defaults to latest. |
+
+### Example
+
+```bash
+# Interactive selection from recommended apps
+flwr new
+
+# Create from a specific app
+flwr new @flwrlabs/quickstart-pytorch
+```
+
+After creation, install the app's dependencies and run it:
+
+```bash
+cd my-app
+pip install -e .
+flwr run .
+```
+
+---
+
+## flwr run
+
+Run a Flower app on a federation (local simulation or remote deployment).
+
+```bash
+flwr run [APP] [SUPERLINK] [OPTIONS]
+```
+
+### Arguments
+
+| Argument | Default | Description |
+|---|---|---|
+| `APP` | `.` | Path to the Flower app directory (containing `pyproject.toml`), or a remote app specifier (`@account/app_name`). |
+| `SUPERLINK` | — | Name of the SuperLink connection defined in your Flower configuration file. |
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--federation TEXT` | The federation to submit the run to. Format: `@<account>/<federation>`. |
+| `-c`, `--run-config TEXT` | Override run configuration values. Accepts `key=value` pairs. Repeatable. |
+| `--federation-config TEXT` | Override federation configuration (simulation parameters). Accepts `key=value` pairs. |
+| `--stream` | Stream logs to stdout after the run starts. |
+| `--format [default\|json]` | Output format. Use `json` for machine-readable output. |
+
+### Examples
+
+```bash
+# Run the app in the current directory using the local simulation
+flwr run .
+
+# Run against a named SuperLink connection
+flwr run . my-superlink
+
+# Override run configuration
+flwr run . -c num-server-rounds=10 -c learning-rate=0.01
+
+# Run a remote app from Flower Hub
+flwr run @flwrlabs/quickstart-pytorch
+
+# Stream logs after submitting
+flwr run . --stream
+```
+
+---
+
+## flwr build
+
+Package a Flower app into a `.fab` (Flower App Bundle) file.
+
+```bash
+flwr build [APP]
+```
+
+### Arguments
+
+| Argument | Default | Description |
+|---|---|---|
+| `APP` | `.` | Path to the Flower app directory. |
+
+### Example
+
+```bash
+flwr build .
+# Produces: myapp-1.0.0-abcd1234.fab
+```
+
+The `.fab` file can be installed on a SuperLink with `flwr install`.
+
+---
+
+## flwr install
+
+Install a Flower app bundle on the current SuperLink.
+
+```bash
+flwr install [FAB_FILE] [SUPERLINK]
+```
+
+### Arguments
+
+| Argument | Description |
+|---|---|
+| `FAB_FILE` | Path to the `.fab` file to install. |
+| `SUPERLINK` | Name of the SuperLink connection. |
+
+---
+
+## flwr log
+
+Stream logs from a running Flower app.
+
+```bash
+flwr log [RUN_ID] [SUPERLINK] [OPTIONS]
+```
+
+### Arguments
+
+| Argument | Description |
+|---|---|
+| `RUN_ID` | The run ID to stream logs for. |
+| `SUPERLINK` | Name of the SuperLink connection. |
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--timeout INT` | Seconds to wait before stopping the log stream. |
+
+### Example
+
+```bash
+flwr log 42 my-superlink
+```
+
+---
+
+## flwr list
+
+List runs on a federation.
+
+```bash
+flwr list [SUPERLINK] [OPTIONS]
+```
+
+### Options
+
+| Option | Description |
+|---|---|
+| `--format [default\|json]` | Output format. |
+
+### Example
+
+```bash
+flwr list my-superlink
+```
+
+---
+
+## flwr stop
+
+Stop a running Flower app.
+
+```bash
+flwr stop [RUN_ID] [SUPERLINK]
+```
+
+### Arguments
+
+| Argument | Description |
+|---|---|
+| `RUN_ID` | The run ID to stop. |
+| `SUPERLINK` | Name of the SuperLink connection. |
+
+### Example
+
+```bash
+flwr stop 42 my-superlink
+```
+
+---
+
+## flwr login
+
+Authenticate with Flower Hub.
+
+```bash
+flwr login [SUPERLINK]
+```
+
+Launches a browser-based device authorization flow and stores credentials in your Flower configuration file.
+
+---
+
+## flwr pull
+
+Pull an app from Flower Hub into the current directory.
+
+```bash
+flwr pull [@account/app_name[==x.y.z]] [SUPERLINK]
+```
+
+---
+
+## flwr supernode
+
+Manage SuperNodes registered to a federation.
+
+```bash
+flwr supernode COMMAND
+```
+
+### flwr supernode register
+
+Register a SuperNode with a federation.
+
+```bash
+flwr supernode register [SUPERLINK]
+```
+
+### flwr supernode unregister
+
+Remove a SuperNode from a federation.
+
+```bash
+flwr supernode unregister [NODE_ID] [SUPERLINK]
+```
+
+### flwr supernode list
+
+List SuperNodes in a federation.
+
+```bash
+flwr supernode list [SUPERLINK]
+```
+
+---
+
+## flwr federation
+
+Manage federations on Flower Hub.
+
+```bash
+flwr federation COMMAND
+```
+
+### flwr federation create
+
+Create a new federation.
+
+```bash
+flwr federation create [NAME]
+```
+
+### flwr federation archive
+
+Archive a federation (removes it from active use).
+
+```bash
+flwr federation archive [FEDERATION]
+```
+
+### flwr federation list
+
+List federations available to your account.
+
+```bash
+flwr federation list
+```
+
+### flwr federation add-supernode
+
+Add a SuperNode to a federation.
+
+```bash
+flwr federation add-supernode [NODE_ID] [FEDERATION]
+```
+
+### flwr federation remove-supernode
+
+Remove a SuperNode from a federation.
+
+```bash
+flwr federation remove-supernode [NODE_ID] [FEDERATION]
+```
+
+### flwr federation simulation-config
+
+Persistently set simulation configuration for a federation.
+
+```bash
+flwr federation simulation-config [FEDERATION] [OPTIONS]
+```
+
+### flwr federation invite
+
+Manage invitations for a federation.
+
+```bash
+flwr federation invite COMMAND
+```
+
+| Subcommand | Description |
+|---|---|
+| `create` | Create an invitation to join a federation. |
+| `list` | List pending invitations. |
+| `accept` | Accept an invitation. |
+| `reject` | Reject an invitation. |
+| `revoke` | Revoke a previously created invitation. |
+
+---
+
+## flwr app
+
+Manage apps on Flower Hub.
+
+```bash
+flwr app COMMAND
+```
+
+### flwr app review
+
+Submit an app for review before publishing.
+
+```bash
+flwr app review
+```
+
+### flwr app publish
+
+Publish an app to Flower Hub.
+
+```bash
+flwr app publish
+```
+
+---
+
+## flwr config
+
+Manage your local Flower configuration.
+
+```bash
+flwr config COMMAND
+```
+
+### flwr config list
+
+List all configuration entries.
+
+```bash
+flwr config list
+```
+
+---
+
+## Server-side entry points
+
+These commands start the Flower infrastructure components and are typically run on server machines.
+
+### flower-superlink
+
+Start a SuperLink — the central coordination service that connects `ServerApp` and `ClientApp` instances.
+
+```bash
+flower-superlink [OPTIONS]
+```
+
+Key options:
+
+| Option | Description |
+|---|---|
+| `--fleet-api-address TEXT` | Address for the Fleet API (SuperNodes connect here). Default: `0.0.0.0:9092`. |
+| `--exec-api-address TEXT` | Address for the Exec API (CLI submits runs here). Default: `0.0.0.0:9093`. |
+| `--database TEXT` | Path to the SQLite database file. Use `:flwr-in-memory-state:` for in-memory state (default). |
+| `--ssl-ca-certfile TEXT` | Path to the CA certificate for mutual TLS. |
+| `--ssl-certfile TEXT` | Path to the server TLS certificate. |
+| `--ssl-keyfile TEXT` | Path to the server TLS private key. |
+
+```bash
+flower-superlink \
+  --fleet-api-address 0.0.0.0:9092 \
+  --exec-api-address 0.0.0.0:9093
+```
+
+### flower-supernode
+
+Start a SuperNode — the client-side daemon that runs `ClientApp` instances in response to messages from the SuperLink.
+
+```bash
+flower-supernode [OPTIONS]
+```
+
+Key options:
+
+| Option | Description |
+|---|---|
+| `--superlink TEXT` | Address of the SuperLink fleet API. Default: `127.0.0.1:9092`. |
+| `--clientappio-api-address TEXT` | Address for the ClientAppIO API. Default: `0.0.0.0:9094`. |
+| `--node-config TEXT` | Node configuration as `key=value` pairs. |
+| `--partition-id INT` | Partition ID for dataset partitioning (populates `context.node_config["partition-id"]`). |
+| `--num-partitions INT` | Total number of data partitions. |
+| `--ssl-ca-certfile TEXT` | CA certificate for mutual TLS. |
+| `--ssl-certfile TEXT` | Client TLS certificate. |
+| `--ssl-keyfile TEXT` | Client TLS private key. |
+
+```bash
+flower-supernode \
+  --superlink 127.0.0.1:9092 \
+  --node-config "partition-id=0" \
+  --node-config "num-partitions=10"
+```
+
+### flower-superexec
+
+Start a SuperExec — an execution service that receives `flwr run` requests from the CLI, builds FABs, and launches `ServerApp` processes.
+
+```bash
+flower-superexec [OPTIONS]
+```
+
+Key options:
+
+| Option | Description |
+|---|---|
+| `--executor TEXT` | Executor class to use (default: built-in subprocess executor). |
+| `--executor-config TEXT` | Executor configuration as `key=value` pairs. |
+| `--ssl-ca-certfile TEXT` | CA certificate. |
+| `--ssl-certfile TEXT` | Server TLS certificate. |
+| `--ssl-keyfile TEXT` | Server TLS private key. |
+
+<Note>
+  In most deployments, `flower-superlink` starts its own internal exec component. You only need `flower-superexec` separately in advanced custom deployment scenarios.
+</Note>

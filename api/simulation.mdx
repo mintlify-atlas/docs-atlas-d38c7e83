@@ -1,0 +1,183 @@
+---
+title: "Simulation API"
+description: "Reference for flwr.simulation.run_simulation() and the Flower simulation engine."
+---
+
+The `flwr.simulation` module lets you run a complete federated learning experiment locally without deploying a SuperLink. It is primarily useful for research and prototyping.
+
+<Warning>
+  `run_simulation()` is deprecated as of recent Flower versions. The recommended approach is to use `flwr run` from the CLI, which invokes the simulation engine automatically when a local federation is configured. See the [quickstart guide](https://flower.ai/docs/framework/tutorial-quickstart-pytorch.html) for details.
+</Warning>
+
+---
+
+## run_simulation
+
+```python
+from flwr.simulation import run_simulation
+
+def run_simulation(
+    server_app: ServerApp,
+    client_app: ClientApp,
+    num_supernodes: int,
+    backend_name: str = "ray",
+    backend_config: BackendConfig | None = None,
+    enable_tf_gpu_growth: bool = False,
+    verbose_logging: bool = False,
+) -> None
+```
+
+Run a Flower federated learning experiment using the simulation engine. The function starts a `ServerApp` on a background thread, then launches the configured backend to execute the `ClientApp` on virtual SuperNodes.
+
+### Parameters
+
+<ParamField path="server_app" type="ServerApp">
+  The `ServerApp` that drives the federated learning rounds. It uses a `Grid` internally to send messages to virtual client nodes.
+</ParamField>
+
+<ParamField path="client_app" type="ClientApp">
+  The `ClientApp` executed on each virtual SuperNode. Receives messages from the `ServerApp` and returns replies.
+</ParamField>
+
+<ParamField path="num_supernodes" type="int">
+  The total number of virtual SuperNodes (clients) available for sampling. Each node runs an independent instance of `client_app`.
+</ParamField>
+
+<ParamField path="backend_name" type="str" default="ray">
+  The simulation backend. Currently `"ray"` is the primary supported backend. Ray must be installed separately (`pip install flwr[simulation]`).
+</ParamField>
+
+<ParamField path="backend_config" type="BackendConfig | None" default="None">
+  A dictionary to configure the backend. Supported top-level keys:
+
+  <Expandable title="backend_config keys">
+    <ResponseField name="init_args" type="dict">
+      Arguments passed to `ray.init()`. Common keys: `logging_level`, `log_to_driver`, `num_cpus`, `num_gpus`.
+    </ResponseField>
+    <ResponseField name="client_resources" type="dict">
+      Resources allocated per client actor. Common keys: `num_cpus` (default: 2), `num_gpus` (default: 0).
+    </ResponseField>
+    <ResponseField name="actor" type="dict">
+      Actor-level configuration. Set `tensorflow: True` to enable GPU memory growth inside actors.
+    </ResponseField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="enable_tf_gpu_growth" type="bool" default="False">
+  Deprecated. Set the `TF_FORCE_GPU_ALLOW_GROWTH=true` environment variable instead. When `True`, enables TensorFlow GPU memory growth on the main server thread to avoid OOM errors when the `ServerApp` and `ClientApp` share a GPU.
+</ParamField>
+
+<ParamField path="verbose_logging" type="bool" default="False">
+  When `False`, only `INFO`, `WARNING`, and `ERROR` log messages are shown. When `True`, `DEBUG`-level logs are also displayed.
+</ParamField>
+
+### Example
+
+```python
+from flwr.client import ClientApp, NumPyClient
+from flwr.common import Context
+from flwr.server import ServerApp, ServerAppComponents, ServerConfig
+from flwr.server.strategy import FedAvg
+from flwr.simulation import run_simulation
+
+# Define the client
+class FlowerClient(NumPyClient):
+    def fit(self, parameters, config):
+        # local training ...
+        return parameters, len(X_train), {}
+
+    def evaluate(self, parameters, config):
+        # local evaluation ...
+        return float(loss), len(X_test), {"accuracy": float(accuracy)}
+
+def client_fn(context: Context):
+    return FlowerClient().to_client()
+
+client_app = ClientApp(client_fn=client_fn)
+
+# Define the server
+def server_fn(context: Context) -> ServerAppComponents:
+    strategy = FedAvg(fraction_fit=0.5)
+    config = ServerConfig(num_rounds=5)
+    return ServerAppComponents(strategy=strategy, config=config)
+
+server_app = ServerApp(server_fn=server_fn)
+
+# Run the simulation
+run_simulation(
+    server_app=server_app,
+    client_app=client_app,
+    num_supernodes=100,
+    backend_config={"client_resources": {"num_cpus": 2, "num_gpus": 0.0}},
+)
+```
+
+### Installation
+
+Install the simulation extras to get Ray:
+
+```bash
+pip install "flwr[simulation]"
+```
+
+### BackendConfig type
+
+```python
+BackendConfig = dict[str, Any]
+```
+
+A flexible dictionary. The keys `init_args`, `client_resources`, and `actor` are treated specially by the simulation engine.
+
+---
+
+## Running simulations via the CLI (recommended)
+
+Instead of calling `run_simulation()` directly, configure a local federation in `pyproject.toml` and use `flwr run`:
+
+```toml
+[tool.flwr.federations.local-simulation]
+options.num-supernodes = 100
+
+[tool.flwr.federations.local-simulation.options.backend.client-resources]
+num-cpus = 2
+num-gpus = 0.0
+```
+
+Then run:
+
+```bash
+flwr run . local-simulation
+```
+
+<Tip>
+  The CLI approach is the recommended way to run simulations going forward. It separates configuration from code and supports running the same app against different federations (local simulation, remote deployment) without code changes.
+</Tip>
+
+---
+
+## How the simulation engine works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant ServerApp
+    participant SimEngine as Simulation Engine (Ray)
+    participant ClientApp
+
+    User->>SimEngine: run_simulation(server_app, client_app, num_supernodes)
+    SimEngine->>ServerApp: Start on background thread with InMemoryGrid
+    loop FL Round
+        ServerApp->>SimEngine: push_messages(messages)
+        SimEngine->>ClientApp: Execute on virtual SuperNode(s)
+        ClientApp-->>SimEngine: Reply messages
+        SimEngine-->>ServerApp: pull_messages → replies
+    end
+    ServerApp-->>User: Run complete
+```
+
+The simulation engine:
+
+1. Creates an in-memory `LinkState` (no network I/O).
+2. Starts the `ServerApp` on a background thread with an `InMemoryGrid`.
+3. Launches Ray actors to execute the `ClientApp` for each sampled node.
+4. Passes messages between the `ServerApp` and client actors through the in-memory state.

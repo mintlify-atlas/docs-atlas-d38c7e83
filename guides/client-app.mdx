@@ -1,0 +1,295 @@
+---
+title: "Building a Client App"
+description: "Learn how to create a Flower ClientApp using decorators, NumPyClient, and the Context object."
+---
+
+A `ClientApp` is the unit of client-side logic in a Flower federated learning run. It receives `Message` objects from the `ServerApp`, processes them (training, evaluation, or arbitrary queries), and returns reply messages. Each `ClientApp` is executed on a SuperNode.
+
+## Two ways to build a ClientApp
+
+Flower provides two approaches depending on how much control you need over message handling:
+
+<Tabs>
+  <Tab title="Decorator API (recommended)">
+    Use `@app.train()` and `@app.evaluate()` decorators to register handlers directly on a `Message`/`Context` interface. This gives you full control over what goes into and out of each message.
+
+    ```python
+    from flwr.clientapp import ClientApp
+    from flwr.app import Context, Message
+
+    app = ClientApp()
+
+    @app.train()
+    def train(msg: Message, context: Context) -> Message:
+        # handle training
+        ...
+
+    @app.evaluate()
+    def evaluate(msg: Message, context: Context) -> Message:
+        # handle evaluation
+        ...
+    ```
+  </Tab>
+  <Tab title="NumPyClient (compatibility)">
+    Use `NumPyClient` when you want a simpler, framework-agnostic interface that works with NumPy arrays. Flower handles the serialization automatically.
+
+    ```python
+    from flwr.client import NumPyClient
+    from flwr.clientapp import ClientApp
+    from flwr.common import Context, NDArrays
+
+    class FlowerClient(NumPyClient):
+        def fit(self, parameters, config):
+            ...
+        def evaluate(self, parameters, config):
+            ...
+
+    def client_fn(context: Context):
+        return FlowerClient().to_client()
+
+    app = ClientApp(client_fn=client_fn)
+    ```
+  </Tab>
+</Tabs>
+
+## Building a ClientApp with the decorator API
+
+The quickstart PyTorch example uses the decorator API end-to-end. Here is the complete `client_app.py`:
+
+<Steps>
+  <Step title="Import Flower and your model">
+    ```python
+    import torch
+    from flwr.app import ArrayRecord, Context, Message, MetricRecord, RecordDict
+    from flwr.clientapp import ClientApp
+
+    from pytorchexample.task import Net, load_data
+    from pytorchexample.task import test as test_fn
+    from pytorchexample.task import train as train_fn
+    ```
+
+    The `Message` and `Context` types are the core building blocks. `ArrayRecord`, `MetricRecord`, and `RecordDict` are used to structure the message content.
+  </Step>
+
+  <Step title="Create a ClientApp instance">
+    ```python
+    app = ClientApp()
+    ```
+
+    The `ClientApp` object is the entry point. You register handlers on it using decorators.
+  </Step>
+
+  <Step title="Register a train handler">
+    ```python
+    @app.train()
+    def train(msg: Message, context: Context):
+        """Train the model on local data."""
+
+        # Load the model and initialize it with the received weights
+        model = Net()
+        model.load_state_dict(msg.content["arrays"].to_torch_state_dict())
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        model.to(device)
+
+        # Read node and run configuration from Context
+        partition_id = context.node_config["partition-id"]
+        num_partitions = context.node_config["num-partitions"]
+        batch_size = context.run_config["batch-size"]
+        trainloader, _ = load_data(partition_id, num_partitions, batch_size)
+
+        # Call the training function
+        train_loss = train_fn(
+            model,
+            trainloader,
+            context.run_config["local-epochs"],
+            msg.content["config"]["lr"],
+            device,
+        )
+
+        # Construct and return reply Message
+        model_record = ArrayRecord(model.state_dict())
+        metrics = {
+            "train_loss": train_loss,
+            "num-examples": len(trainloader.dataset),
+        }
+        metric_record = MetricRecord(metrics)
+        content = RecordDict({"arrays": model_record, "metrics": metric_record})
+        return Message(content=content, reply_to=msg)
+    ```
+
+    The handler receives the current global model weights inside `msg.content["arrays"]`. After local training, it returns the updated weights and metrics.
+  </Step>
+
+  <Step title="Register an evaluate handler">
+    ```python
+    @app.evaluate()
+    def evaluate(msg: Message, context: Context):
+        """Evaluate the model on local data."""
+
+        model = Net()
+        model.load_state_dict(msg.content["arrays"].to_torch_state_dict())
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        model.to(device)
+
+        partition_id = context.node_config["partition-id"]
+        num_partitions = context.node_config["num-partitions"]
+        batch_size = context.run_config["batch-size"]
+        _, valloader = load_data(partition_id, num_partitions, batch_size)
+
+        eval_loss, eval_acc = test_fn(model, valloader, device)
+
+        metrics = {
+            "eval_loss": eval_loss,
+            "eval_acc": eval_acc,
+            "num-examples": len(valloader.dataset),
+        }
+        metric_record = MetricRecord(metrics)
+        content = RecordDict({"metrics": metric_record})
+        return Message(content=content, reply_to=msg)
+    ```
+  </Step>
+</Steps>
+
+## Understanding the Context object
+
+The `Context` object is passed to every handler and carries per-node and per-run information. It has three main attributes:
+
+| Attribute | Type | Description |
+|---|---|---|
+| `context.node_config` | `dict` | Static node-level configuration (e.g., `partition-id`, `num-partitions`) |
+| `context.run_config` | `dict` | Dynamic run-level configuration from `pyproject.toml` (e.g., `local-epochs`, `batch-size`) |
+| `context.state` | `RecordDict` | Mutable per-node state that persists across rounds |
+
+```python
+# Read partition assignment from node config
+partition_id = context.node_config["partition-id"]
+
+# Read hyperparameters from run config (set in pyproject.toml)
+local_epochs = context.run_config["local-epochs"]
+batch_size = context.run_config["batch-size"]
+
+# Save something to state that persists across rounds
+context.state["my_key"] = MetricRecord({"loss_history": []})
+```
+
+<Note>
+`node_config` is set when a SuperNode is registered and is static for the lifetime of the node. `run_config` is set per-run in `pyproject.toml` under `[tool.flwr.app.config]`.
+</Note>
+
+## NumPyClient vs Client
+
+Use `NumPyClient` when you want Flower to handle parameter serialization for you. Use the lower-level `Client` (or the decorator API) when you need direct access to `Message` objects.
+
+<CardGroup cols={2}>
+  <Card title="NumPyClient" icon="layer-group">
+    Works with `NDArrays` (lists of NumPy arrays). Flower automatically converts between `NDArrays` and `Parameters`. Best for standard ML training loops.
+
+    Methods to implement:
+    - `get_parameters(config) -> NDArrays`
+    - `fit(parameters, config) -> (NDArrays, int, dict)`
+    - `evaluate(parameters, config) -> (float, int, dict)`
+  </Card>
+  <Card title="Decorator API / Client" icon="bolt">
+    Works directly with `Message` and `Context`. Full control over serialization and message structure. Required for custom message types or advanced workflows.
+
+    Methods to implement:
+    - `@app.train()` handler
+    - `@app.evaluate()` handler
+    - `@app.query()` handler (optional)
+  </Card>
+</CardGroup>
+
+### NumPyClient example
+
+```python
+from flwr.client import NumPyClient
+from flwr.clientapp import ClientApp
+from flwr.common import Context, NDArrays
+import numpy as np
+
+class FlowerClient(NumPyClient):
+    def __init__(self, model, trainloader, testloader):
+        self.model = model
+        self.trainloader = trainloader
+        self.testloader = testloader
+
+    def get_parameters(self, config: dict) -> NDArrays:
+        """Return current model weights as a list of NumPy arrays."""
+        return [val.cpu().numpy() for val in self.model.state_dict().values()]
+
+    def fit(self, parameters: NDArrays, config: dict) -> tuple[NDArrays, int, dict]:
+        """Train with the global parameters, return updated weights."""
+        # Set model weights
+        params_dict = zip(self.model.state_dict().keys(), parameters)
+        state_dict = {k: torch.tensor(v) for k, v in params_dict}
+        self.model.load_state_dict(state_dict, strict=True)
+
+        # Train
+        train(self.model, self.trainloader, epochs=config.get("local_epochs", 1))
+
+        # Return updated weights, number of examples, and metrics
+        return self.get_parameters({}), len(self.trainloader.dataset), {}
+
+    def evaluate(self, parameters: NDArrays, config: dict) -> tuple[float, int, dict]:
+        """Evaluate the global parameters on local data."""
+        params_dict = zip(self.model.state_dict().keys(), parameters)
+        state_dict = {k: torch.tensor(v) for k, v in params_dict}
+        self.model.load_state_dict(state_dict, strict=True)
+
+        loss, accuracy = test(self.model, self.testloader)
+        return float(loss), len(self.testloader.dataset), {"accuracy": accuracy}
+
+
+def client_fn(context: Context):
+    partition_id = context.node_config["partition-id"]
+    num_partitions = context.node_config["num-partitions"]
+    trainloader, testloader = load_data(partition_id, num_partitions)
+    return FlowerClient(Net(), trainloader, testloader).to_client()
+
+
+app = ClientApp(client_fn=client_fn)
+```
+
+## App lifespan
+
+Use `@app.lifespan()` for one-time initialization and cleanup (e.g., loading a large model checkpoint once, then releasing GPU memory when the run ends):
+
+```python
+from flwr.clientapp import ClientApp
+from flwr.common import Context
+
+app = ClientApp()
+
+@app.lifespan()
+def lifespan(context: Context):
+    # Runs once before any messages are processed
+    print("ClientApp starting up")
+
+    yield  # App is running
+
+    # Runs once after all messages have been processed
+    print("ClientApp shutting down")
+```
+
+## Custom action routing
+
+You can register multiple train or evaluate handlers for different action names. The `ServerApp` routes messages to the correct handler using the `message_type` field:
+
+```python
+app = ClientApp()
+
+# Routes messages with message_type="train" (default action)
+@app.train()
+def train(msg: Message, context: Context) -> Message:
+    ...
+
+# Routes messages with message_type="train.finetune"
+@app.train("finetune")
+def finetune(msg: Message, context: Context) -> Message:
+    ...
+
+# Routes messages with message_type="query"
+@app.query()
+def query(msg: Message, context: Context) -> Message:
+    ...
+```

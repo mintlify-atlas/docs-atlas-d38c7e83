@@ -1,0 +1,339 @@
+---
+title: "Federated Learning with TensorFlow"
+description: "Train a Keras CNN on CIFAR-10 across multiple clients using Flower and TensorFlow, with FedAvg for model aggregation."
+---
+
+This example demonstrates a complete federated learning setup using TensorFlow/Keras and Flower. Ten simulated clients each hold a partition of the CIFAR-10 dataset and train a shared Keras model locally. The server aggregates client updates each round using `FedAvg`.
+
+The source code lives in [`examples/quickstart-tensorflow`](https://github.com/flwrlabs/flower/tree/main/examples/quickstart-tensorflow) in the Flower GitHub repository.
+
+## Project structure
+
+```
+quickstart-tensorflow/
+├── tfexample/
+│   ├── __init__.py
+│   ├── client_app.py   # ClientApp with train and evaluate handlers
+│   ├── server_app.py   # ServerApp running FedAvg
+│   └── task.py         # Model definition and data loading
+├── pyproject.toml      # Dependencies and Flower app configuration
+└── README.md
+```
+
+## Get started
+
+<Steps>
+  <Step title="Install Flower">
+    Create a virtual environment, then install Flower with simulation support:
+
+    ```bash
+    pip install flwr[simulation]
+    ```
+  </Step>
+
+  <Step title="Bootstrap the project">
+    ```bash
+    flwr new @flwrlabs/quickstart-tensorflow
+    ```
+  </Step>
+
+  <Step title="Install project dependencies">
+    ```bash
+    pip install -e .
+    ```
+  </Step>
+
+  <Step title="Run the federation">
+    ```bash
+    flwr run . --stream
+    ```
+
+    Expected output:
+
+    ```
+    INFO :      Starting FedAvg strategy:
+    INFO :          ├── Number of rounds: 3
+    INFO :      [ROUND 1/3]
+    INFO :      configure_train: Sampled 5 nodes (out of 10)
+    INFO :      aggregate_train: Received 5 results and 0 failures
+    INFO :          └──> Aggregated MetricRecord: {'train_loss': 2.0013, 'train_acc': 0.2624}
+    INFO :      configure_evaluate: Sampled 10 nodes (out of 10)
+    INFO :      aggregate_evaluate: Received 10 results and 0 failures
+    INFO :          └──> Aggregated MetricRecord: {'eval_acc': 0.1216, 'eval_loss': 2.2686}
+    ...
+    Saving final model to disk as final_model.keras...
+    ```
+
+    Override config values at runtime:
+
+    ```bash
+    flwr run . --run-config "num-server-rounds=5 batch-size=16"
+    ```
+  </Step>
+</Steps>
+
+## Code walkthrough
+
+### The model and data (`task.py`)
+
+The Keras model is a sequential CNN compiled with the Adam optimizer and sparse categorical cross-entropy loss. `load_model` accepts a `learning_rate` argument so the client can configure it from `run_config`.
+
+```python task.py
+import os
+
+import keras
+from flwr_datasets import FederatedDataset
+from flwr_datasets.partitioner import IidPartitioner
+from keras import layers
+
+# Make TensorFlow log less verbose
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+
+
+def load_model(learning_rate: float = 0.001):
+    # Define a simple CNN for CIFAR-10 and set Adam optimizer
+    model = keras.Sequential(
+        [
+            keras.Input(shape=(32, 32, 3)),
+            layers.Conv2D(32, kernel_size=(3, 3), activation="relu"),
+            layers.MaxPooling2D(pool_size=(2, 2)),
+            layers.Conv2D(64, kernel_size=(3, 3), activation="relu"),
+            layers.MaxPooling2D(pool_size=(2, 2)),
+            layers.Flatten(),
+            layers.Dropout(0.5),
+            layers.Dense(10, activation="softmax"),
+        ]
+    )
+    optimizer = keras.optimizers.Adam(learning_rate)
+    model.compile(
+        optimizer=optimizer,
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"],
+    )
+    return model
+```
+
+Data loading partitions CIFAR-10 using Flower Datasets and returns NumPy arrays, which Keras expects directly.
+
+```python task.py
+fds = None  # Cache FederatedDataset
+
+
+def load_data(partition_id, num_partitions):
+    # Download and partition dataset
+    # Only initialize `FederatedDataset` once
+    global fds
+    if fds is None:
+        partitioner = IidPartitioner(num_partitions=num_partitions)
+        fds = FederatedDataset(
+            dataset="uoft-cs/cifar10",
+            partitioners={"train": partitioner},
+        )
+    partition = fds.load_partition(partition_id, "train")
+
+    # Divide data on each node: 80% train, 20% test
+    partition = partition.train_test_split(test_size=0.2)
+
+    partition["train"].set_format(type="numpy", columns=["img", "label"])
+    partition["test"].set_format(type="numpy", columns=["img", "label"])
+
+    x_train = partition["train"][:]["img"].astype("float32") / 255.0
+    y_train = partition["train"][:]["label"]
+    x_test = partition["test"][:]["img"].astype("float32") / 255.0
+    y_test = partition["test"][:]["label"]
+
+    return x_train, y_train, x_test, y_test
+```
+
+<Note>
+TensorFlow processes images in channels-last format (height, width, channels), so no transposing is required here. PyTorch, by contrast, uses channels-first (channels, height, width), which is why the PyTorch example applies a `ToTensor` transform.
+</Note>
+
+### The ClientApp (`client_app.py`)
+
+The key difference from PyTorch is how model weights are exchanged. Keras uses `model.get_weights()` and `model.set_weights()`, which both operate on lists of NumPy arrays. The `ArrayRecord` class provides `to_numpy_ndarrays()` to decode incoming weights and accepts a list of ndarrays directly when constructing the reply.
+
+```python client_app.py
+import keras
+from flwr.app import ArrayRecord, Context, Message, MetricRecord, RecordDict
+from flwr.clientapp import ClientApp
+
+from tfexample.task import load_data, load_model
+
+# Flower ClientApp
+app = ClientApp()
+
+
+@app.train()
+def train(msg: Message, context: Context):
+    """Train the model on local data."""
+
+    # Reset local Tensorflow state
+    keras.backend.clear_session()
+
+    # Load the data
+    partition_id = context.node_config["partition-id"]
+    num_partitions = context.node_config["num-partitions"]
+    x_train, y_train, _, _ = load_data(partition_id, num_partitions)
+
+    # Load the model
+    model = load_model(context.run_config["learning-rate"])
+    model.set_weights(msg.content["arrays"].to_numpy_ndarrays())
+    epochs = context.run_config["local-epochs"]
+    batch_size = context.run_config["batch-size"]
+    verbose = context.run_config.get("verbose")
+
+    # Train the model
+    history = model.fit(
+        x_train,
+        y_train,
+        epochs=epochs,
+        batch_size=batch_size,
+        verbose=verbose,
+    )
+
+    # Get training metrics
+    train_loss = history.history["loss"][-1] if "loss" in history.history else None
+    train_acc = (
+        history.history["accuracy"][-1] if "accuracy" in history.history else None
+    )
+
+    # Pack and send the model weights and metrics as a message
+    model_record = ArrayRecord(model.get_weights())
+    metrics = {"num-examples": len(x_train)}
+    if train_loss is not None:
+        metrics["train_loss"] = train_loss
+    if train_acc is not None:
+        metrics["train_acc"] = train_acc
+    content = RecordDict({"arrays": model_record, "metrics": MetricRecord(metrics)})
+    return Message(content=content, reply_to=msg)
+
+
+@app.evaluate()
+def evaluate(msg: Message, context: Context):
+    """Evaluate the model on local data."""
+
+    # Reset local Tensorflow state
+    keras.backend.clear_session()
+
+    # Load the data
+    partition_id = context.node_config["partition-id"]
+    num_partitions = context.node_config["num-partitions"]
+    _, _, x_test, y_test = load_data(partition_id, num_partitions)
+
+    # Load the model
+    model = load_model(context.run_config["learning-rate"])
+    model.set_weights(msg.content["arrays"].to_numpy_ndarrays())
+
+    # Evaluate the model
+    eval_loss, eval_acc = model.evaluate(x_test, y_test, verbose=0)
+
+    # Pack and send the model weights and metrics as a message
+    metrics = {
+        "eval_acc": eval_acc,
+        "eval_loss": eval_loss,
+        "num-examples": len(x_test),
+    }
+    content = RecordDict({"metrics": MetricRecord(metrics)})
+    return Message(content=content, reply_to=msg)
+```
+
+<Tip>
+`keras.backend.clear_session()` is called at the start of each handler to prevent TensorFlow from accumulating graph nodes across rounds, which would otherwise increase memory usage over a long run.
+</Tip>
+
+### Keras vs PyTorch: weight exchange comparison
+
+| Operation | PyTorch | TensorFlow/Keras |
+|-----------|---------|-----------------|
+| Receive weights from server | `model.load_state_dict(arrays.to_torch_state_dict())` | `model.set_weights(arrays.to_numpy_ndarrays())` |
+| Send weights to server | `ArrayRecord(model.state_dict())` | `ArrayRecord(model.get_weights())` |
+| Weight format | Ordered `state_dict` (name → tensor) | List of NumPy arrays |
+
+### The ServerApp (`server_app.py`)
+
+The server initializes the model using `get_weights()`, runs FedAvg for the configured number of rounds, and saves the final Keras model to disk.
+
+```python server_app.py
+from flwr.app import ArrayRecord, Context
+from flwr.serverapp import Grid, ServerApp
+from flwr.serverapp.strategy import FedAvg
+
+from tfexample.task import load_model
+
+# Create the ServerApp
+app = ServerApp()
+
+
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    """Main entry point for the ServerApp."""
+    # Load config
+    num_rounds = context.run_config["num-server-rounds"]
+    fraction_train = context.run_config["fraction-train"]
+
+    # Load initial model
+    model = load_model()
+    arrays = ArrayRecord(model.get_weights())
+
+    # Define and start FedAvg strategy
+    strategy = FedAvg(
+        fraction_train=fraction_train,
+    )
+
+    result = strategy.start(
+        grid=grid,
+        initial_arrays=arrays,
+        num_rounds=num_rounds,
+    )
+
+    # Save the final model
+    ndarrays = result.arrays.to_numpy_ndarrays()
+    final_model_name = "final_model.keras"
+    print(f"Saving final model to disk as {final_model_name}...")
+    model.set_weights(ndarrays)
+    model.save(final_model_name)
+```
+
+`result.arrays.to_numpy_ndarrays()` converts the aggregated `ArrayRecord` back into the list of NumPy arrays that `model.set_weights()` expects, and then `model.save()` writes the full Keras model (architecture + weights + optimizer state) to disk.
+
+### Configuration (`pyproject.toml`)
+
+```toml pyproject.toml
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quickstart-tensorflow"
+version = "1.0.2"
+description = "Federated Learning with Tensorflow/Keras and Flower (Quickstart Example)"
+license = "Apache-2.0"
+dependencies = [
+    "flwr[simulation]>=1.28.0",
+    "flwr-datasets[vision]>=0.6.0",
+    "tensorflow>=2.9.1, != 2.11.1 ; (platform_machine == \"x86_64\" or platform_machine == \"aarch64\")",
+    "tensorflow-macos>=2.9.1, != 2.11.1 ; sys_platform == \"darwin\" and platform_machine == \"arm64\"",
+]
+
+[tool.flwr.app]
+publisher = "flwrlabs"
+
+[tool.flwr.app.components]
+serverapp = "tfexample.server_app:app"
+clientapp = "tfexample.client_app:app"
+
+[tool.flwr.app.config]
+num-server-rounds = 3
+local-epochs = 1
+batch-size = 32
+learning-rate = 0.005
+fraction-train = 0.5
+verbose = false
+```
+
+## Next steps
+
+- Try a non-IID partition using `DirichletPartitioner` from Flower Datasets to test how FedAvg handles data heterogeneity.
+- Add a centralized `evaluate_fn` to the `FedAvg` strategy to track global model accuracy each round.
+- See the [PyTorch example](/examples/pytorch) for the equivalent setup using `torch.nn` and `state_dict`.

@@ -1,0 +1,405 @@
+---
+title: "Server API"
+description: "Reference for the flwr.server module, including ServerApp, ServerConfig, Server, Grid, and ServerAppComponents."
+---
+
+The `flwr.server` module provides the building blocks for implementing federated learning servers.
+
+## Module exports
+
+```python
+from flwr.server import (
+    ClientManager,
+    Grid,
+    History,
+    Server,
+    ServerApp,
+    ServerAppComponents,
+    ServerConfig,
+    SimpleClientManager,
+    strategy,
+    workflow,
+)
+```
+
+---
+
+## ServerApp
+
+`flwr.server.ServerApp` is the entry point for server-side federated learning logic. It orchestrates rounds by communicating with `ClientApp` instances via the `Grid`.
+
+### Constructor
+
+```python
+ServerApp(
+    server_fn: ServerFn | None = None,
+)
+```
+
+<ParamField path="server_fn" type="ServerFn | None" default="None">
+  A function with the signature `def server_fn(context: Context) -> ServerAppComponents`. Use this to configure the server's strategy, round count, and other settings. Recommended way to initialize a `ServerApp`.
+</ParamField>
+
+<Note>
+  Passing `server`, `config`, `strategy`, or `client_manager` directly to the `ServerApp` constructor is deprecated. Wrap them in `ServerAppComponents` returned from a `server_fn` instead.
+</Note>
+
+### Decorators
+
+#### `@app.main()`
+
+Register a custom main function that takes full control of the federated learning loop via the `Grid`.
+
+```python
+app.main() -> Callable[[ServerAppCallable], ServerAppCallable]
+```
+
+The decorated function must have the signature:
+
+```python
+def main(grid: Grid, context: Context) -> None:
+    ...
+```
+
+Mutually exclusive with passing a `Strategy` via `server_fn`.
+
+#### `@app.lifespan()`
+
+Register a lifespan context manager for setup and teardown logic.
+
+```python
+app.lifespan() -> Callable[
+    [Callable[[Context], Iterator[None]]],
+    Callable[[Context], Iterator[None]],
+]
+```
+
+The decorated function must `yield` exactly once:
+
+```python
+@app.lifespan()
+def lifespan(context: Context) -> None:
+    print("ServerApp starting up")
+    yield
+    print("ServerApp shutting down")
+```
+
+### Usage examples
+
+<CodeGroup>
+
+```python Using server_fn and a strategy
+from flwr.server import ServerApp, ServerAppComponents, ServerConfig
+from flwr.server.strategy import FedAvg
+from flwr.common import Context
+
+def server_fn(context: Context) -> ServerAppComponents:
+    strategy = FedAvg(fraction_fit=0.5)
+    config = ServerConfig(num_rounds=3)
+    return ServerAppComponents(strategy=strategy, config=config)
+
+app = ServerApp(server_fn=server_fn)
+```
+
+```python Using a custom main loop
+from flwr.server import ServerApp
+from flwr.server.grid import Grid
+from flwr.common import Context
+
+app = ServerApp()
+
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    node_ids = list(grid.get_node_ids())
+    for fl_round in range(3):
+        messages = [
+            grid.create_message(
+                content=RecordDict(),
+                message_type="train",
+                dst_node_id=nid,
+                group_id=str(fl_round),
+            )
+            for nid in node_ids
+        ]
+        replies = list(grid.send_and_receive(messages))
+```
+
+</CodeGroup>
+
+---
+
+## ServerConfig
+
+`flwr.server.ServerConfig` is a dataclass that configures the number of rounds and per-round timeout.
+
+```python
+from flwr.server import ServerConfig
+
+@dataclass
+class ServerConfig:
+    num_rounds: int = 1
+    round_timeout: float | None = None
+```
+
+<ResponseField name="num_rounds" type="int" default="1">
+  Number of federated learning rounds to execute.
+</ResponseField>
+
+<ResponseField name="round_timeout" type="float | None" default="None">
+  Maximum time in seconds to wait for client responses in a single round. `None` means no timeout.
+</ResponseField>
+
+---
+
+## ServerAppComponents
+
+`flwr.server.ServerAppComponents` is a dataclass returned by `server_fn` to configure the `ServerApp`.
+
+```python
+from flwr.server import ServerAppComponents
+
+@dataclass
+class ServerAppComponents:
+    server: Server | None = None
+    config: ServerConfig | None = None
+    strategy: Strategy | None = None
+    client_manager: ClientManager | None = None
+```
+
+<ResponseField name="server" type="Server | None" default="None">
+  A `Server` instance (or subclass). If `None`, one is created with defaults.
+</ResponseField>
+
+<ResponseField name="config" type="ServerConfig | None" default="None">
+  Training configuration specifying `num_rounds` and `round_timeout`. If `None`, defaults to `ServerConfig(num_rounds=1)`.
+</ResponseField>
+
+<ResponseField name="strategy" type="Strategy | None" default="None">
+  The aggregation strategy. If `None`, defaults to `FedAvg`.
+</ResponseField>
+
+<ResponseField name="client_manager" type="ClientManager | None" default="None">
+  A `ClientManager` implementation. If `None`, defaults to `SimpleClientManager`.
+</ResponseField>
+
+---
+
+## Server
+
+`flwr.server.Server` implements the standard federated learning loop: initialize parameters, run rounds of `fit` and `evaluate`, then disconnect clients.
+
+### Constructor
+
+```python
+Server(
+    *,
+    client_manager: ClientManager,
+    strategy: Strategy | None = None,
+)
+```
+
+<ParamField path="client_manager" type="ClientManager">
+  The `ClientManager` instance that tracks connected clients. Required.
+</ParamField>
+
+<ParamField path="strategy" type="Strategy | None" default="None">
+  The aggregation strategy. Defaults to `FedAvg` if not provided.
+</ParamField>
+
+### Methods
+
+#### `fit`
+
+```python
+def fit(self, num_rounds: int, timeout: float | None) -> tuple[History, float]
+```
+
+Run the federated learning loop for `num_rounds` rounds.
+
+<ParamField path="num_rounds" type="int">
+  Number of rounds to run.
+</ParamField>
+
+<ParamField path="timeout" type="float | None">
+  Per-round timeout in seconds. Pass `None` for no timeout.
+</ParamField>
+
+Returns a `(History, elapsed_seconds)` tuple.
+
+#### `fit_round`
+
+```python
+def fit_round(
+    self,
+    server_round: int,
+    timeout: float | None,
+) -> tuple[Parameters | None, dict[str, Scalar], FitResultsAndFailures] | None
+```
+
+Execute one round of federated training.
+
+#### `evaluate_round`
+
+```python
+def evaluate_round(
+    self,
+    server_round: int,
+    timeout: float | None,
+) -> tuple[float | None, dict[str, Scalar], EvaluateResultsAndFailures] | None
+```
+
+Execute one round of federated evaluation.
+
+#### `set_strategy`
+
+```python
+def set_strategy(self, strategy: Strategy) -> None
+```
+
+Replace the server's current strategy.
+
+#### `set_max_workers`
+
+```python
+def set_max_workers(self, max_workers: int | None) -> None
+```
+
+Set the number of threads used to communicate with clients in parallel.
+
+#### `client_manager`
+
+```python
+def client_manager(self) -> ClientManager
+```
+
+Return the `ClientManager` used by this server.
+
+---
+
+## Grid
+
+`flwr.server.Grid` is the abstract interface used inside `@app.main()` functions to send messages to client nodes and receive their replies.
+
+### Methods
+
+#### `get_node_ids`
+
+```python
+def get_node_ids(self) -> Iterable[int]
+```
+
+Return the IDs of all nodes currently registered with the SuperLink.
+
+#### `create_message`
+
+```python
+def create_message(
+    self,
+    content: RecordDict,
+    message_type: str,
+    dst_node_id: int,
+    group_id: str,
+    ttl: float | None = None,
+) -> Message
+```
+
+Construct a new `Message` to send to a specific node.
+
+<ParamField path="content" type="RecordDict">
+  The payload to send. Use `RecordDict` to hold `ArrayRecord`, `MetricRecord`, or `ConfigRecord` entries.
+</ParamField>
+
+<ParamField path="message_type" type="str">
+  The action the receiving `ClientApp` should perform. Standard values: `"train"`, `"evaluate"`, `"query"`.
+</ParamField>
+
+<ParamField path="dst_node_id" type="int">
+  ID of the destination SuperNode.
+</ParamField>
+
+<ParamField path="group_id" type="str">
+  Group identifier; typically the current FL round number as a string.
+</ParamField>
+
+<ParamField path="ttl" type="float | None" default="None">
+  Time-to-live in seconds for the round trip of this message. Defaults to `DEFAULT_TTL` (43,200 seconds).
+</ParamField>
+
+#### `push_messages`
+
+```python
+def push_messages(self, messages: Iterable[Message]) -> Iterable[str]
+```
+
+Send messages to their destination nodes. Returns an iterable of message IDs.
+
+#### `pull_messages`
+
+```python
+def pull_messages(self, message_ids: Iterable[str]) -> Iterable[Message]
+```
+
+Pull reply messages matching the given message IDs.
+
+#### `send_and_receive`
+
+```python
+def send_and_receive(
+    self,
+    messages: Iterable[Message],
+    *,
+    timeout: float | None = None,
+) -> Iterable[Message]
+```
+
+Send messages and block until all replies arrive or `timeout` is exceeded.
+
+<ParamField path="messages" type="Iterable[Message]">
+  Messages to send.
+</ParamField>
+
+<ParamField path="timeout" type="float | None" default="None">
+  Maximum seconds to wait for replies. `None` waits indefinitely for all replies.
+</ParamField>
+
+<Note>
+  `Driver` is a deprecated alias for `Grid`. Use `Grid` in all new code.
+</Note>
+
+---
+
+## ClientManager
+
+`flwr.server.ClientManager` is the abstract interface for tracking connected clients.
+
+`flwr.server.SimpleClientManager` is the default implementation.
+
+### Key methods
+
+```python
+def num_available(self) -> int
+def sample(
+    self,
+    num_clients: int,
+    min_num_clients: int | None = None,
+    criterion: Criterion | None = None,
+) -> list[ClientProxy]
+def all(self) -> dict[str, ClientProxy]
+def register(self, client: ClientProxy) -> bool
+def unregister(self, client: ClientProxy) -> None
+def wait_for(self, num_clients: int, timeout: int = 86400) -> bool
+```
+
+---
+
+## History
+
+`flwr.server.History` stores per-round metrics produced during training.
+
+```python
+history.losses_distributed   # list[tuple[int, float]]
+history.losses_centralized   # list[tuple[int, float]]
+history.metrics_distributed  # dict[str, list[tuple[int, Scalar]]]
+history.metrics_centralized  # dict[str, list[tuple[int, Scalar]]]
+history.metrics_distributed_fit  # dict[str, list[tuple[int, Scalar]]]
+```

@@ -1,0 +1,304 @@
+---
+title: "TLS & Authentication"
+description: "Secure Flower federation traffic with TLS and restrict SuperNode access using public key authentication."
+---
+
+Flower supports multiple layers of security for federation deployments. This page covers:
+
+1. **TLS** — encrypts all traffic between SuperLink and SuperNodes (and between the `flwr` CLI and SuperLink)
+2. **SuperNode authentication** — restricts which SuperNodes can join the federation using EC public key whitelisting
+3. **Account authentication** — enterprise-grade user login via OpenID Connect (Flower Enterprise feature)
+
+<Warning>
+  Never run a federation exposed to the internet without TLS. The `--insecure` flag is intended for local development only. Any deployment where SuperNodes connect over a network requires TLS to prevent eavesdropping and man-in-the-middle attacks.
+</Warning>
+
+## TLS
+
+### Certificate requirements
+
+TLS in Flower requires three files on the SuperLink and one file on each SuperNode:
+
+| File | Used by | Description |
+|------|---------|-------------|
+| `ca.crt` | SuperLink, SuperNodes, CLI | Certificate Authority certificate |
+| `server.pem` | SuperLink | SuperLink's TLS certificate |
+| `server.key` | SuperLink | SuperLink's private key |
+
+For prototyping, you can generate self-signed certificates using the script in the [Flower Authentication example](https://github.com/flwrlabs/flower/tree/main/examples/supernode-authentication):
+
+```bash
+python generate_creds.py
+```
+
+This creates a `certificates/` directory. For production, follow your organization's PKI standards and use a trusted CA.
+
+<Warning>
+  Self-signed certificates are acceptable for research and prototyping. Do not use them in production environments where SuperNodes are operated by external parties.
+</Warning>
+
+### Launch SuperLink with TLS
+
+Replace `--insecure` with the three TLS flags. The `certificates/` directory must be reachable from the working directory:
+
+```bash
+flower-superlink \
+    --ssl-ca-certfile certificates/ca.crt \
+    --ssl-certfile certificates/server.pem \
+    --ssl-keyfile certificates/server.key
+```
+
+**Flag reference:**
+
+| Flag | Description |
+|------|-------------|
+| `--ssl-ca-certfile` | Path to the CA certificate. Used to verify SuperNode identities. |
+| `--ssl-certfile` | Path to the SuperLink's TLS certificate. Identifies the SuperLink to connecting parties. |
+| `--ssl-keyfile` | Path to the SuperLink's private key. Used to decrypt incoming traffic. |
+
+### Connect SuperNodes with TLS
+
+Replace `--insecure` with `--root-certificates` pointing to the CA certificate:
+
+<CodeGroup>
+
+```bash SuperNode 1
+flower-supernode \
+    --root-certificates certificates/ca.crt \
+    --superlink 127.0.0.1:9092 \
+    --clientappio-api-address 127.0.0.1:9094 \
+    --node-config "partition-id=0 num-partitions=2"
+```
+
+```bash SuperNode 2
+flower-supernode \
+    --root-certificates certificates/ca.crt \
+    --superlink 127.0.0.1:9092 \
+    --clientappio-api-address 127.0.0.1:9095 \
+    --node-config "partition-id=1 num-partitions=2"
+```
+
+</CodeGroup>
+
+### Configure the CLI for TLS
+
+When the SuperLink requires TLS, the `flwr` CLI must also present a certificate. In your Flower configuration file (`~/.flwr/config.toml`), replace `insecure = true` with `root-certificates`:
+
+```toml
+[superlink.local-deployment]
+address = "127.0.0.1:9093"
+root-certificates = "/absolute/path/to/certificates/ca.crt"
+```
+
+Then run as usual:
+
+```bash
+flwr run . local-deployment --stream
+```
+
+All other CLI commands (`flwr list`, `flwr log`, `flwr stop`) will also use TLS automatically once the connection profile is configured.
+
+---
+
+## SuperNode authentication
+
+TLS encrypts traffic but does not restrict _which_ SuperNodes can connect. SuperNode authentication adds a whitelist so only registered SuperNodes can join the federation.
+
+Flower offers two modes:
+
+| Mode | Description |
+|------|-------------|
+| Automatic | SuperLink verifies a timestamp-based signature on every request to prevent impersonation and replay attacks. Any SuperNode can connect. No extra configuration required. |
+| CLI-managed | SuperLink maintains a whitelist of EC public keys. Only SuperNodes with a registered public key can connect. Requires `--enable-supernode-auth`. |
+
+CLI-managed authentication requires TLS to be enabled.
+
+### Generate authentication keys
+
+Use the script in the [Flower Authentication example](https://github.com/flwrlabs/flower/tree/main/examples/supernode-authentication) to generate EC key pairs for the SuperLink and each SuperNode:
+
+```bash
+python generate_creds.py
+```
+
+This creates a `keys/` directory with key pairs for the SuperLink and each SuperNode.
+
+### Enable authentication on the SuperLink
+
+Add `--enable-supernode-auth` alongside the TLS flags:
+
+```bash
+flower-superlink \
+    --ssl-ca-certfile certificates/ca.crt \
+    --ssl-certfile certificates/server.pem \
+    --ssl-keyfile certificates/server.key \
+    --enable-supernode-auth
+```
+
+### Register SuperNodes
+
+With the SuperLink running, register each SuperNode's public key using the `flwr` CLI. Your `config.toml` must point to this SuperLink with a valid `root-certificates` entry.
+
+```bash
+# Register SuperNode 1
+flwr supernode register keys/supernode_credentials_1.pub local-deployment
+
+# Register SuperNode 2
+flwr supernode register keys/supernode_credentials_2.pub local-deployment
+```
+
+Verify registered nodes:
+
+```bash
+flwr supernode list local-deployment
+```
+
+```
+┏━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┓
+┃       Node ID        ┃ Owner ┃   Status   ┃ Elapsed  ┃   Status Changed @   ┃
+┡━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━┩
+│ 16019329408659850374 │ none  │ registered │          │ N/A                  │
+├──────────────────────┼───────┼────────────┼──────────┼──────────────────────┤
+│ 8392976743692794070  │ none  │ registered │          │ N/A                  │
+└──────────────────────┴───────┴────────────┴──────────┴──────────────────────┘
+```
+
+### Connect SuperNodes with their private keys
+
+Each SuperNode must present its private key when connecting. Pass `--auth-supernode-private-key` alongside the TLS flags:
+
+<CodeGroup>
+
+```bash SuperNode 1
+flower-supernode \
+    --root-certificates certificates/ca.crt \
+    --superlink 127.0.0.1:9092 \
+    --clientappio-api-address 127.0.0.1:9094 \
+    --node-config "partition-id=0 num-partitions=2" \
+    --auth-supernode-private-key keys/supernode_credentials_1
+```
+
+```bash SuperNode 2
+flower-supernode \
+    --root-certificates certificates/ca.crt \
+    --superlink 127.0.0.1:9092 \
+    --clientappio-api-address 127.0.0.1:9095 \
+    --node-config "partition-id=1 num-partitions=2" \
+    --auth-supernode-private-key keys/supernode_credentials_2
+```
+
+</CodeGroup>
+
+After connecting, verify that the SuperNodes show `online` status:
+
+```bash
+flwr supernode list local-deployment
+```
+
+```
+┏━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┓
+┃       Node ID        ┃ Owner ┃ Status  ┃ Elapsed ┃   Status Changed @   ┃
+┡━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━┩
+│ 16019329408659850374 │ none  │ online  │ 1m 35s  │ 2025-10-13 13:40:47Z │
+├──────────────────────┼───────┼─────────┼─────────┼──────────────────────┤
+│ 8392976743692794070  │ none  │ online  │ 79s     │ 2025-10-13 13:52:21Z │
+└──────────────────────┴───────┴─────────┴─────────┴──────────────────────┘
+```
+
+### Unregister a SuperNode
+
+<Warning>
+  Unregistering a SuperNode is permanent and cannot be undone. The removed SuperNode can never reconnect — a new EC key pair is required to register a replacement.
+</Warning>
+
+```bash
+# flwr supernode unregister <node-id> <superlink>
+flwr supernode unregister 16019329408659850374 local-deployment
+```
+
+### Security considerations
+
+- Store private keys securely. Anyone with access to a SuperNode's private key can impersonate that node.
+- Distribute keys only through trusted, out-of-band channels.
+- Regularly audit registered nodes using `flwr supernode list`.
+- Promptly unregister any compromised nodes and issue new key pairs.
+
+---
+
+## Account authentication (Flower Enterprise)
+
+<Note>
+  Account-level authentication via OpenID Connect is a Flower Enterprise feature. See [Flower Enterprise](https://flower.ai/enterprise) for details.
+</Note>
+
+Account authentication lets users log in to a SuperLink using an OIDC provider (e.g., Keycloak, Okta, Auth0). When enabled, runs are **private by default** — only the account that submitted a run can view or interact with it.
+
+### Prerequisites
+
+- An OIDC provider configured with a client ID and secret
+- An OpenFGA server for fine-grained authorization
+
+### Configure the SuperLink
+
+Create a YAML configuration file:
+
+```yaml account-auth-config.yaml
+authentication:
+  authn_type: oidc
+  authn_url:          # OIDC provider's authorization_endpoint
+  token_url:          # OIDC provider's token_endpoint
+  validate_url:       # OIDC provider's account-authinfo_endpoint
+  oidc_client_id:     # OIDC provider Client ID
+  oidc_client_secret: # The corresponding Client Secret
+
+authorization:
+  authz_type: openfga
+  authz_url:          # The base OpenFGA API URL
+  store_id:           # The store ID containing the model store
+  model_id:           # The model ID containing the latest authorization model
+  relation:           # The authorized relation, e.g. has_access
+  object:             # Object and identifier, e.g. service:researchgrid
+```
+
+Pass the config to the SuperLink:
+
+```bash
+flower-superlink \
+    --account-auth-config=account-auth-config.yaml \
+    --ssl-ca-certfile certificates/ca.crt \
+    --ssl-certfile certificates/server.pem \
+    --ssl-keyfile certificates/server.key
+```
+
+### Log in from the CLI
+
+Add the SuperLink connection to your `config.toml`:
+
+```toml
+[superlink.my-prod-superlink]
+address = "<SUPERLINK-ADDRESS>:<CONTROL-API-PORT>"
+root-certificates = "<PATH/TO/ca.crt>"
+```
+
+Then log in:
+
+```bash
+flwr login my-prod-superlink
+```
+
+```
+A browser window has been opened for you to log into your Flower account.
+If it did not open automatically, use this URL:
+https://account.flower.blue/realms/flower/device?user_code=...
+✅ Login successful.
+```
+
+Once logged in, all subsequent CLI commands authenticate automatically:
+
+```bash
+flwr run . my-prod-superlink --stream
+```
+
+<Warning>
+  Account authentication is only supported over TLS connections. Make sure your SuperLink is configured with certificates before enabling OIDC.
+</Warning>

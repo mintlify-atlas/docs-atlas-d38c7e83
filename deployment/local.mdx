@@ -1,0 +1,193 @@
+---
+title: "Running Flower Locally"
+description: "Run the full Deployment Engine locally for development and testing using SuperLink and SuperNodes."
+---
+
+When developing a Flower app, you can run the Deployment Engine entirely on your local machine. This lets you test the full federation stack — SuperLink, SuperNodes, and your app — before moving to a remote or cloud deployment.
+
+<Note>
+  The local Deployment Engine is separate from the simulation runtime. When you run `flwr run .` against the default local profile (with `address = ":local:"`), Flower uses a managed local SuperLink with the simulation runtime. The steps below show how to wire up a named SuperLink connection that uses the full Deployment Runtime.
+</Note>
+
+## Prerequisites
+
+- `flwr` CLI installed: `pip install -U flwr`
+- A Flower app created with `flwr new` (or an existing app directory)
+- Three separate terminal windows
+
+## Start the federation
+
+<Steps>
+  <Step title="Start the SuperLink">
+    In a new terminal, start the SuperLink in insecure mode:
+
+    ```bash
+    flower-superlink --insecure
+    ```
+
+    The SuperLink starts and listens on three ports:
+
+    | Port | Purpose |
+    |------|---------|
+    | `9091` | ServerAppIo API (ServerApp connections) |
+    | `9092` | Fleet API (SuperNode connections) |
+    | `9093` | Control API (CLI commands and `flwr run`) |
+
+    <Warning>
+      `--insecure` disables TLS and sends all communication in plaintext. Use this only for local development and testing. For any deployment exposed to a network, use TLS. See [TLS & Authentication](/deployment/tls-authentication).
+    </Warning>
+  </Step>
+
+  <Step title="Start two SuperNodes">
+    Open two additional terminals and start a SuperNode in each. The `--clientappio-api-address` ports must differ when running multiple SuperNodes on the same machine.
+
+    **Terminal 2 — SuperNode 1:**
+
+    ```bash
+    flower-supernode \
+        --insecure \
+        --superlink 127.0.0.1:9092 \
+        --clientappio-api-address 127.0.0.1:9094 \
+        --node-config "partition-id=0 num-partitions=2"
+    ```
+
+    **Terminal 3 — SuperNode 2:**
+
+    ```bash
+    flower-supernode \
+        --insecure \
+        --superlink 127.0.0.1:9092 \
+        --clientappio-api-address 127.0.0.1:9095 \
+        --node-config "partition-id=1 num-partitions=2"
+    ```
+
+    **Flag reference:**
+
+    | Flag | Description |
+    |------|-------------|
+    | `--insecure` | Allow unencrypted connections (development only) |
+    | `--superlink` | Address of the SuperLink Fleet API |
+    | `--clientappio-api-address` | Address this SuperNode exposes for ClientApp connections |
+    | `--node-config` | Key-value pairs passed to the ClientApp at runtime |
+
+    <Note>
+      In a real deployment, each SuperNode runs on its own machine. When running on separate machines, you can omit `--clientappio-api-address` and let it default, since port conflicts no longer apply.
+    </Note>
+  </Step>
+
+  <Step title="Configure a SuperLink connection">
+    Before running your app, you need a named SuperLink connection in your Flower configuration file. Find the file path by running:
+
+    ```bash
+    flwr config list
+    ```
+
+    ```
+    Flower Config file: /path/to/.flwr/config.toml
+    SuperLink connections:
+      supergrid
+      local (default)
+    ```
+
+    Open the `config.toml` file and add a new connection at the end:
+
+    ```toml
+    [superlink.local-deployment]
+    address = "127.0.0.1:9093"
+    insecure = true
+    ```
+
+    The string following `[superlink.]` is your connection name. It cannot contain a dot (`.`). You'll pass this name to `flwr run`.
+  </Step>
+
+  <Step title="Run your Flower app">
+    From your app directory, submit a run against the `local-deployment` connection and stream the logs:
+
+    ```bash
+    flwr run . local-deployment --stream
+    ```
+
+    To submit without streaming (returns immediately after printing the run ID):
+
+    ```bash
+    flwr run . local-deployment
+    ```
+
+    You can also stream logs for an already-submitted run:
+
+    ```bash
+    flwr log <RUN_ID> --stream
+    ```
+  </Step>
+</Steps>
+
+## Managing runs
+
+Once you have an active SuperLink, you can inspect and control runs using the Flower CLI.
+
+```bash
+# List all runs
+flwr list
+
+# Inspect a specific run
+flwr list --run-id <RUN_ID>
+
+# Stop a running or pending run
+flwr stop <RUN_ID>
+```
+
+## Stop the background SuperLink
+
+`flwr stop` terminates a run but leaves the SuperLink process running in the background. To stop the SuperLink itself:
+
+<CodeGroup>
+
+```bash macOS / Linux
+# Find the process
+ps aux | grep '[f]lower-superlink.*--control-api-address 127.0.0.1:39093'
+
+# Stop the process
+pkill -f 'flower-superlink.*--control-api-address 127.0.0.1:39093'
+```
+
+```powershell Windows PowerShell
+# Find the process
+Get-CimInstance Win32_Process |
+  Where-Object {
+    $_.CommandLine -like '*flower-superlink*--control-api-address 127.0.0.1:39093*'
+  } |
+  Select-Object ProcessId, CommandLine
+
+# Stop the process
+Get-CimInstance Win32_Process |
+  Where-Object {
+    $_.CommandLine -like '*flower-superlink*--control-api-address 127.0.0.1:39093*'
+  } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId }
+```
+
+</CodeGroup>
+
+<Note>
+  The managed local SuperLink (used by the default `address = ":local:"` profile) listens on `127.0.0.1:39093`. If you changed the port with `FLWR_LOCAL_CONTROL_API_PORT`, replace `39093` in the commands above.
+</Note>
+
+## Local runtime state
+
+The managed local SuperLink stores its state under `$FLWR_HOME/local-superlink/` (defaults to `~/.flwr/local-superlink/`):
+
+| File | Description |
+|------|-------------|
+| `state.db` | SuperLink state database |
+| `ffs/` | File artifacts |
+| `superlink.log` | SuperLink process output |
+
+These files persist across runs. If you encounter `database is locked` errors, check `superlink.log` for details.
+
+## Next steps
+
+Once your app works locally, move to a real deployment:
+
+- [Docker Deployment](/deployment/docker) — Run each component in an isolated container
+- [TLS & Authentication](/deployment/tls-authentication) — Secure SuperLink ↔ SuperNode communication
+- [Cloud Deployment](/deployment/cloud) — Deploy on GCP, Azure, or other cloud providers

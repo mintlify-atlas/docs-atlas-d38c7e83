@@ -1,0 +1,326 @@
+---
+title: "Using and Customizing Strategies"
+description: "Learn how to configure built-in strategies like FedAvg and how to implement a custom strategy."
+---
+
+A strategy defines the federated learning algorithm running on the `ServerApp` side: which nodes to sample, what messages to send, and how to aggregate results. Flower provides a set of built-in strategies and a `Strategy` base class for building your own.
+
+## Using a built-in strategy
+
+The recommended way to use a strategy is to call `strategy.start()` inside `@app.main()`. The strategy handles sampling, message construction, sending via the `Grid`, receiving replies, and aggregation.
+
+```python
+from flwr.serverapp import Grid, ServerApp
+from flwr.serverapp.strategy import FedAvg
+from flwr.app import ArrayRecord, ConfigRecord, Context
+
+app = ServerApp()
+
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    num_rounds = context.run_config["num-server-rounds"]
+
+    # Initialize global model
+    arrays = ArrayRecord(...)  # your model weights here
+
+    # Create strategy
+    strategy = FedAvg(fraction_evaluate=0.5)
+
+    # Run federated learning
+    result = strategy.start(
+        grid=grid,
+        initial_arrays=arrays,
+        num_rounds=num_rounds,
+    )
+
+    print("Final metrics:", result.train_metrics_clientapp)
+```
+
+## Available built-in strategies
+
+Flower ships with many strategies out of the box:
+
+| Strategy | Description |
+|---|---|
+| `FedAvg` | Federated Averaging ([McMahan et al., 2016](https://arxiv.org/abs/1602.05629)) |
+| `FedAvgM` | FedAvg with server-side momentum |
+| `FedAdam` | Adaptive Federated Optimization with Adam |
+| `FedAdagrad` | Adaptive Federated Optimization with Adagrad |
+| `FedYogi` | Adaptive Federated Optimization with Yogi |
+| `FedProx` | FedAvg with proximal term regularization |
+| `FedMedian` | Aggregation using coordinate-wise median |
+| `FedTrimmedAvg` | Aggregation using trimmed mean |
+| `QFedAvg` | q-FedAvg for fair resource allocation |
+| `Krum` / `MultiKrum` | Byzantine-robust aggregation |
+| `Bulyan` | Byzantine-robust aggregation |
+
+Import any strategy from `flwr.serverapp.strategy`:
+
+```python
+from flwr.serverapp.strategy import FedAvg, FedProx, FedAdam
+```
+
+## Configuring FedAvg
+
+`FedAvg` is the most commonly used strategy. All parameters have defaults and are keyword-only:
+
+```python
+from flwr.serverapp.strategy import FedAvg
+
+strategy = FedAvg(
+    # Sampling
+    fraction_train=1.0,          # Fraction of nodes to sample for training
+    fraction_evaluate=1.0,       # Fraction of nodes to sample for evaluation
+    min_train_nodes=2,           # Minimum nodes required for a training round
+    min_evaluate_nodes=2,        # Minimum nodes required for an evaluation round
+    min_available_nodes=2,       # Minimum nodes that must be connected
+
+    # Message keys (must match what your ClientApp reads/writes)
+    arrayrecord_key="arrays",    # Key for model weights in message content
+    configrecord_key="config",   # Key for config in message content
+    weighted_by_key="num-examples",  # MetricRecord key used as aggregation weight
+
+    # Custom aggregation functions (optional)
+    train_metrics_aggr_fn=None,     # (list[RecordDict], str) -> MetricRecord
+    evaluate_metrics_aggr_fn=None,  # (list[RecordDict], str) -> MetricRecord
+)
+```
+
+### FedAvg.start() parameters
+
+```python
+result = strategy.start(
+    grid=grid,                     # Grid instance from @app.main()
+    initial_arrays=arrays,         # Initial global model as ArrayRecord
+    num_rounds=3,                  # Number of FL rounds (default: 3)
+    timeout=3600,                  # Seconds to wait for client replies (default: 3600)
+    train_config=ConfigRecord(),   # Config sent to clients during training
+    evaluate_config=ConfigRecord(), # Config sent to clients during evaluation
+    evaluate_fn=None,              # Optional centralized eval: (int, ArrayRecord) -> MetricRecord
+)
+```
+
+The `Result` object returned by `strategy.start()` contains:
+
+```python
+result.arrays                         # Final aggregated ArrayRecord
+result.train_metrics_clientapp        # dict[round -> MetricRecord] from training
+result.evaluate_metrics_clientapp     # dict[round -> MetricRecord] from evaluation
+result.evaluate_metrics_serverapp     # dict[round -> MetricRecord] from evaluate_fn
+```
+
+## Implementing a custom strategy
+
+To implement a custom strategy, subclass `flwr.serverapp.strategy.Strategy` and implement four abstract methods.
+
+<Steps>
+  <Step title="Subclass Strategy">
+    ```python
+    from collections.abc import Iterable
+    from flwr.common import ArrayRecord, ConfigRecord, Message, MetricRecord
+    from flwr.server import Grid
+    from flwr.serverapp.strategy import Strategy
+
+    class MyCustomStrategy(Strategy):
+        def __init__(self, num_clients_per_round: int = 5):
+            self.num_clients = num_clients_per_round
+    ```
+  </Step>
+
+  <Step title="Implement configure_train()">
+    `configure_train()` selects nodes and constructs the messages to send for training. It returns an iterable of `Message` objects.
+
+    ```python
+    def configure_train(
+        self,
+        server_round: int,
+        arrays: ArrayRecord,
+        config: ConfigRecord,
+        grid: Grid,
+    ) -> Iterable[Message]:
+        """Select nodes and build train messages."""
+        from flwr.app import MessageType
+        from flwr.common import RecordDict
+        import random
+
+        # Sample a subset of available nodes
+        all_node_ids = list(grid.get_node_ids())
+        sampled_ids = random.sample(all_node_ids, min(self.num_clients, len(all_node_ids)))
+
+        # Inject the current round into config
+        config["server-round"] = server_round
+
+        # Build one message per sampled node
+        record = RecordDict({"arrays": arrays, "config": config})
+        return [
+            Message(content=record, message_type=MessageType.TRAIN, dst_node_id=nid)
+            for nid in sampled_ids
+        ]
+    ```
+  </Step>
+
+  <Step title="Implement aggregate_train()">
+    `aggregate_train()` receives reply messages from clients and returns aggregated arrays and metrics.
+
+    ```python
+    def aggregate_train(
+        self,
+        server_round: int,
+        replies: Iterable[Message],
+    ) -> tuple[ArrayRecord | None, MetricRecord | None]:
+        """Aggregate model updates using weighted average."""
+        from flwr.serverapp.strategy.strategy_utils import (
+            aggregate_arrayrecords,
+            aggregate_metricrecords,
+        )
+
+        # Filter out error replies
+        valid = [msg for msg in replies if not msg.has_error()]
+        if not valid:
+            return None, None
+
+        contents = [msg.content for msg in valid]
+        arrays = aggregate_arrayrecords(contents, weighted_by_key="num-examples")
+        metrics = aggregate_metricrecords(contents, weighted_by_key="num-examples")
+        return arrays, metrics
+    ```
+  </Step>
+
+  <Step title="Implement configure_evaluate() and aggregate_evaluate()">
+    ```python
+    def configure_evaluate(
+        self,
+        server_round: int,
+        arrays: ArrayRecord,
+        config: ConfigRecord,
+        grid: Grid,
+    ) -> Iterable[Message]:
+        """Select nodes and build evaluation messages."""
+        from flwr.app import MessageType
+        from flwr.common import RecordDict
+        import random
+
+        all_node_ids = list(grid.get_node_ids())
+        sampled_ids = random.sample(all_node_ids, min(self.num_clients, len(all_node_ids)))
+        config["server-round"] = server_round
+        record = RecordDict({"arrays": arrays, "config": config})
+        return [
+            Message(content=record, message_type=MessageType.EVALUATE, dst_node_id=nid)
+            for nid in sampled_ids
+        ]
+
+    def aggregate_evaluate(
+        self,
+        server_round: int,
+        replies: Iterable[Message],
+    ) -> MetricRecord | None:
+        """Aggregate evaluation metrics."""
+        from flwr.serverapp.strategy.strategy_utils import aggregate_metricrecords
+
+        valid = [msg for msg in replies if not msg.has_error()]
+        if not valid:
+            return None
+        return aggregate_metricrecords(
+            [msg.content for msg in valid], weighted_by_key="num-examples"
+        )
+
+    def summary(self) -> None:
+        from flwr.common import log
+        from logging import INFO
+        log(INFO, "MyCustomStrategy: num_clients_per_round=%d", self.num_clients)
+    ```
+  </Step>
+
+  <Step title="Use the custom strategy in ServerApp">
+    ```python
+    from flwr.serverapp import Grid, ServerApp
+    from flwr.app import ArrayRecord, Context
+
+    app = ServerApp()
+
+    @app.main()
+    def main(grid: Grid, context: Context) -> None:
+        arrays = ArrayRecord(...)  # initial model weights
+        strategy = MyCustomStrategy(num_clients_per_round=5)
+
+        result = strategy.start(
+            grid=grid,
+            initial_arrays=arrays,
+            num_rounds=context.run_config["num-server-rounds"],
+        )
+        print(result)
+    ```
+  </Step>
+</Steps>
+
+## Strategy abstract interface
+
+The `Strategy` base class (`flwr.serverapp.strategy.Strategy`) requires implementing five methods:
+
+```python
+class Strategy(ABC):
+
+    @abstractmethod
+    def configure_train(
+        self, server_round: int, arrays: ArrayRecord, config: ConfigRecord, grid: Grid
+    ) -> Iterable[Message]:
+        """Return messages to send to client nodes for training."""
+
+    @abstractmethod
+    def aggregate_train(
+        self, server_round: int, replies: Iterable[Message]
+    ) -> tuple[ArrayRecord | None, MetricRecord | None]:
+        """Aggregate training replies. Return updated arrays and metrics."""
+
+    @abstractmethod
+    def configure_evaluate(
+        self, server_round: int, arrays: ArrayRecord, config: ConfigRecord, grid: Grid
+    ) -> Iterable[Message]:
+        """Return messages to send to client nodes for evaluation."""
+
+    @abstractmethod
+    def aggregate_evaluate(
+        self, server_round: int, replies: Iterable[Message]
+    ) -> MetricRecord | None:
+        """Aggregate evaluation replies. Return metrics."""
+
+    @abstractmethod
+    def summary(self) -> None:
+        """Log strategy configuration summary."""
+```
+
+<Note>
+`strategy.start()` is a concrete method on the base class that calls `configure_train`, `aggregate_train`, `configure_evaluate`, and `aggregate_evaluate` in sequence for each round. You do not need to override it unless you need a fundamentally different loop structure.
+</Note>
+
+## Differential privacy strategy wrappers
+
+For server-side or client-side differential privacy, Flower provides strategy wrappers that can be composed with any base strategy:
+
+```python
+from flwr.serverapp.strategy import (
+    FedAvg,
+    DifferentialPrivacyServerSideFixedClipping,
+    DifferentialPrivacyClientSideFixedClipping,
+)
+
+# Server-side fixed clipping (clipping happens on the server after aggregation)
+strategy = DifferentialPrivacyServerSideFixedClipping(
+    strategy=FedAvg(),
+    noise_multiplier=0.1,
+    clipping_norm=1.0,
+    num_sampled_clients=10,
+)
+
+# Client-side fixed clipping (clipping happens on the client via fixedclipping_mod)
+strategy = DifferentialPrivacyClientSideFixedClipping(
+    strategy=FedAvg(),
+    noise_multiplier=0.1,
+    clipping_norm=1.0,
+    num_sampled_clients=10,
+)
+```
+
+<Warning>
+When using `DifferentialPrivacyClientSideFixedClipping` or `DifferentialPrivacyClientSideAdaptiveClipping`, you must also add the corresponding mod (`fixedclipping_mod` or `adaptiveclipping_mod`) to your `ClientApp`. See the [Client Middleware (Mods)](/guides/mods) guide.
+</Warning>

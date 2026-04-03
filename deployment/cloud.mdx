@@ -1,0 +1,456 @@
+---
+title: "Cloud Deployment"
+description: "Deploy Flower federations on Google Cloud Platform, Microsoft Azure, and other cloud providers."
+---
+
+Flower's Deployment Engine maps naturally onto cloud infrastructure. The typical pattern is:
+
+- **SuperLink** runs on a cloud VM or Kubernetes node with public ports exposed
+- **SuperNodes** run on distributed machines (other VMs, edge devices, or on-premises servers) and connect outbound to the SuperLink
+- The `flwr` CLI submits runs from any machine with network access to the SuperLink's Control API (port `9093`)
+
+This page walks through deploying Flower on GCP with Kubernetes, and on Azure with VMs.
+
+<Note>
+  The examples below use `--insecure` for clarity. For production deployments, replace `--insecure` with TLS certificates. See [TLS & Authentication](/deployment/tls-authentication).
+</Note>
+
+## Ports to open
+
+| Port | Protocol | Purpose |
+|------|----------|---------|
+| `9092` | TCP | Fleet API — SuperNode connections |
+| `9093` | TCP | Control API — `flwr run`, `flwr list`, `flwr log` |
+| `9091` | TCP | ServerAppIo API — ServerApp executor connections (internal only, typically not exposed publicly) |
+
+<Tabs>
+  <Tab title="Google Cloud Platform (GKE)">
+
+## Deploying on GCP with Kubernetes (GKE)
+
+This guide deploys Flower on GCP using Google Kubernetes Engine (GKE) in Autopilot mode. The architecture runs SuperLink, SuperNodes, and app executors (SuperExec) as separate Kubernetes Pods.
+
+### Step 1: Create a GKE cluster
+
+1. Create or select a GCP project (e.g., `flower-gcp`) in the [GCP Console](https://console.cloud.google.com).
+2. Enable the **Kubernetes Engine API** from the GCP Console search bar.
+3. Navigate to **Products > Create a Kubernetes Cluster** and create a new cluster in **Autopilot** mode. Assign a name (e.g., `quickstart-numpy`) and choose a region (e.g., `us-central1`). Use default values for all other settings.
+
+Allow a few minutes for the cluster to become ready.
+
+### Step 2: Configure the Google Cloud SDK
+
+Install and initialize `gcloud`:
+
+```bash
+# macOS with Homebrew
+brew install --cask google-cloud-sdk
+
+# Initialize
+gcloud init
+gcloud version
+```
+
+Install `kubectl` and connect it to your cluster:
+
+```bash
+gcloud components install kubectl
+gcloud auth login
+gcloud config set project <YOUR_PROJECT_ID>
+gcloud container clusters get-credentials quickstart-numpy --region us-central1
+
+# Verify connection
+kubectl config current-context
+```
+
+### Step 3: Create a Google Artifact Registry
+
+The SuperExec image must be built with your app's dependencies and pushed to a registry the GKE cluster can pull from.
+
+```bash
+# Enable the Artifact Registry API
+gcloud services enable artifactregistry.googleapis.com
+
+# Create a repository
+gcloud artifacts repositories create flower-gcp-example-artifacts \
+    --repository-format=docker \
+    --location=us-central1
+
+# Configure Docker authentication
+gcloud auth configure-docker us-central1-docker.pkg.dev
+
+# Grant write permissions to your account
+gcloud projects add-iam-policy-binding <YOUR_PROJECT_ID> \
+    --member="user:<YOUR_EMAIL>" \
+    --role="roles/artifactregistry.writer"
+```
+
+### Step 4: Build and push the SuperExec image
+
+Create a Dockerfile for your SuperExec container:
+
+```docker superexec.Dockerfile
+FROM flwr/superexec:1.29.0
+
+WORKDIR /app
+
+COPY pyproject.toml .
+RUN sed -i 's/.*flwr\[simulation\].*//' pyproject.toml \
+   && python -m pip install -U --no-cache-dir .
+
+ENTRYPOINT ["flower-superexec"]
+```
+
+Build, tag, and push the image:
+
+```bash
+# Build for amd64 (required for GKE Autopilot)
+docker build --platform linux/amd64 \
+    -f superexec.Dockerfile \
+    -t quickstart_numpy_superexec:0.0.1 .
+
+# Tag for Artifact Registry
+docker tag quickstart_numpy_superexec:0.0.1 \
+    us-central1-docker.pkg.dev/<YOUR_PROJECT_ID>/flower-gcp-example-artifacts/quickstart_numpy_superexec:0.0.1
+
+# Push
+docker push \
+    us-central1-docker.pkg.dev/<YOUR_PROJECT_ID>/flower-gcp-example-artifacts/quickstart_numpy_superexec:0.0.1
+```
+
+### Step 5: Deploy Flower Pods
+
+Create the following Kubernetes deployment manifests. Replace `<YOUR_PROJECT_ID>` with your GCP project ID.
+
+**superlink-deployment.yaml** — SuperLink with a LoadBalancer service:
+
+```yaml superlink-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: superlink
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: superlink
+  template:
+    metadata:
+      labels:
+        app: superlink
+    spec:
+      containers:
+      - name: superlink
+        image: flwr/superlink:1.29.0
+        args:
+          - "--insecure"
+          - "--isolation"
+          - "process"
+        ports:
+        - containerPort: 9091
+        - containerPort: 9092
+        - containerPort: 9093
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: superlink-service
+spec:
+  selector:
+    app: superlink
+  ports:
+  - protocol: TCP
+    port: 9091
+    targetPort: 9091
+    name: superlink-serverappioapi
+  - protocol: TCP
+    port: 9092
+    targetPort: 9092
+    name: superlink-fleetapi
+  - protocol: TCP
+    port: 9093
+    targetPort: 9093
+    name: superlink-controlapi
+  type: LoadBalancer
+```
+
+**supernode-1-deployment.yaml** — first SuperNode:
+
+```yaml supernode-1-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: supernode-1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: supernode-1
+  template:
+    metadata:
+      labels:
+        app: supernode-1
+    spec:
+      containers:
+      - name: supernode
+        image: flwr/supernode:1.29.0
+        args:
+          - "--insecure"
+          - "--superlink"
+          - "superlink-service:9092"
+          - "--clientappio-api-address"
+          - "0.0.0.0:9094"
+          - "--isolation"
+          - "process"
+        ports:
+        - containerPort: 9094
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: supernode-1-service
+spec:
+  selector:
+    app: supernode-1
+  ports:
+  - protocol: TCP
+    port: 9094
+    targetPort: 9094
+```
+
+**superexec-serverapp-deployment.yaml** — ServerApp executor:
+
+```yaml superexec-serverapp-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: superexec-serverapp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: superexec-serverapp
+  template:
+    metadata:
+      labels:
+        app: superexec-serverapp
+    spec:
+      containers:
+      - name: superexec-serverapp
+        image: us-central1-docker.pkg.dev/<YOUR_PROJECT_ID>/flower-gcp-example-artifacts/quickstart_numpy_superexec:0.0.1
+        args:
+          - "--insecure"
+          - "--appio-api-address"
+          - "superlink-service:9091"
+          - "--plugin-type"
+          - "serverapp"
+```
+
+Apply all deployments using a helper script:
+
+```bash k8s-deploy.sh
+#!/bin/bash -l
+
+kubectl apply -f superlink-deployment.yaml
+sleep 0.1
+kubectl apply -f supernode-1-deployment.yaml
+sleep 0.1
+kubectl apply -f supernode-2-deployment.yaml
+sleep 0.1
+kubectl apply -f superexec-serverapp-deployment.yaml
+sleep 0.1
+kubectl apply -f superexec-clientapp-1-deployment.yaml
+sleep 0.1
+kubectl apply -f superexec-clientapp-2-deployment.yaml
+```
+
+Monitor Pod status in **Kubernetes Engine > Workloads** in the GCP Console. Allow 3–5 minutes for Pods to become ready.
+
+### Step 6: Submit a run
+
+Get the SuperLink's external IP:
+
+```bash
+kubectl get service superlink-service
+```
+
+Add a connection to your Flower configuration file (`~/.flwr/config.toml`):
+
+```toml
+[superlink.gcp-deployment]
+address = "<EXTERNAL_IP>:9093"
+insecure = true
+```
+
+Submit a run:
+
+```bash
+flwr run . gcp-deployment --stream
+```
+
+### Clean up
+
+To tear down all Pods:
+
+```bash k8s-shutdown.sh
+#!/bin/bash -l
+
+kubectl delete -f superlink-deployment.yaml
+kubectl delete -f supernode-1-deployment.yaml
+kubectl delete -f supernode-2-deployment.yaml
+kubectl delete -f superexec-serverapp-deployment.yaml
+kubectl delete -f superexec-clientapp-1-deployment.yaml
+kubectl delete -f superexec-clientapp-2-deployment.yaml
+```
+
+<Note>
+  If you shut down and recreate a cluster, the `EXTERNAL_IP` of `superlink-service` will change. Update `config.toml` with the new address before running again.
+</Note>
+
+  </Tab>
+  <Tab title="Microsoft Azure (VMs)">
+
+## Deploying on Azure with Virtual Machines
+
+This guide creates a Flower federation on Azure using three VMs: one server running the SuperLink and two clients running SuperNodes.
+
+### Step 1: Create the VMs
+
+In the [Azure Portal](https://portal.azure.com), navigate to **Create > Azure virtual machine** and create three VMs with the following settings:
+
+| Property | Value |
+|----------|-------|
+| Names | `flower-server`, `flower-client-1`, `flower-client-2` |
+| Image | `Ubuntu Server 24.04 - x64 Gen2 LTS` |
+| Size | `Standard_D2s_v3 - 2 vcpus, 8 GiB memory` |
+
+Download the `.pem` key file for each VM and restrict permissions:
+
+```bash
+chmod 400 <PATH_TO_PEM_FILE>
+```
+
+SSH into each VM:
+
+```bash
+ssh -i <PATH_TO_PEM_FILE> azureuser@<PUBLIC_IP>
+```
+
+<Tip>
+  Create a resource group and assign all three VMs to it. This makes it easier to manage and delete resources when you're done.
+</Tip>
+
+### Step 2: Configure networking
+
+The SuperLink listens on ports `9092` (Fleet API for SuperNodes) and `9093` (Control API for CLI). Open these ports on the server VM's inbound rules in **Networking > Add inbound port rule**.
+
+**Port 9092** — allow connections from client VMs:
+
+| Field | Value |
+|-------|-------|
+| Source | `IP Addresses` |
+| Source IP addresses | Comma-separated public IPs of client VMs |
+| Destination port ranges | `9092` |
+| Protocol | `TCP` |
+
+**Port 9093** — allow connections from your local machine (or `Any` for open access):
+
+| Field | Value |
+|-------|-------|
+| Source | `IP Addresses` (or `Any`) |
+| Source IP addresses | Your local machine's public IP |
+| Destination port ranges | `9093` |
+| Protocol | `TCP` |
+
+### Step 3: Install Flower and start processes
+
+On each VM, install Flower:
+
+```bash
+pip install -U flwr
+```
+
+Start the SuperLink on the server VM:
+
+```bash
+# Server VM
+flower-superlink --insecure
+```
+
+Start a SuperNode on each client VM, pointing at the server's public IP:
+
+```bash
+# Client VM 1
+flower-supernode \
+  --insecure \
+  --superlink="<SUPERLINK_PUBLIC_IP>:9092"
+
+# Client VM 2
+flower-supernode \
+  --insecure \
+  --superlink="<SUPERLINK_PUBLIC_IP>:9092"
+```
+
+### Step 4: Submit a run from your local machine
+
+Install Flower locally and create an app:
+
+```bash
+pip install -U flwr
+flwr new @flwrlabs/quickstart-numpy
+cd quickstart-numpy && pip install -e .
+```
+
+Add the Azure SuperLink connection to your Flower configuration file (`~/.flwr/config.toml`):
+
+```toml
+[superlink.my-federation]
+address = "<SUPERLINK_PUBLIC_IP>:9093"
+insecure = true
+```
+
+Submit the run:
+
+```bash
+flwr run . my-federation --stream
+```
+
+<Warning>
+  This guide uses `--insecure` and is not suitable for production. Enable TLS and SuperNode authentication before deploying with real data. See [TLS & Authentication](/deployment/tls-authentication).
+</Warning>
+
+<Note>
+  As an alternative to managing Python environments on each VM, you can run Flower in Docker on each VM. See [Docker Deployment](/deployment/docker).
+</Note>
+
+  </Tab>
+</Tabs>
+
+## General architecture
+
+Regardless of cloud provider, the deployment pattern follows the same structure:
+
+```
+Local machine (flwr CLI)
+        │
+        │ flwr run . <connection>     (port 9093 - Control API)
+        ▼
+    SuperLink (cloud VM / K8s Pod)
+        │
+        │ port 9092 (Fleet API)       │ port 9091 (ServerAppIo API)
+        ▼                             ▼
+   SuperNode 1, 2, ...          SuperExec (ServerApp)
+        │
+        │ clientappio port (9094, 9095, ...)
+        ▼
+   SuperExec (ClientApp)
+```
+
+- The SuperLink is the only component that needs to be reachable from both SuperNodes and the CLI.
+- SuperNodes connect _outbound_ to the SuperLink — they do not need publicly open inbound ports.
+- The `flwr` CLI connects to the SuperLink's Control API on port `9093`.
+
+## Next steps
+
+- [TLS & Authentication](/deployment/tls-authentication) — Secure your cloud deployment with TLS and SuperNode public key whitelisting
+- [Docker Deployment](/deployment/docker) — Package each component into containers for reproducible cloud deployments

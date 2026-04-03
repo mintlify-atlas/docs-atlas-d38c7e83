@@ -1,0 +1,119 @@
+---
+title: "Federated Learning"
+description: "What federated learning is, how a training round works in Flower, and why data stays local."
+---
+
+Federated learning (FL) is a machine learning approach where a model is trained across many devices or organizations without any participant sending their raw data to a central server. Instead, each participant trains on their own local data and only shares model updates—such as gradient information or updated weights—with the server. The server aggregates these updates to improve a shared global model.
+
+## Why data stays local
+
+In classical centralized training, all data is collected in one place before training begins. Federated learning inverts this: computation moves to the data rather than data moving to the computation.
+
+This matters when:
+- **Regulations prohibit data sharing** (e.g., GDPR, HIPAA).
+- **Data is too large to transmit** (e.g., high-resolution medical images on edge devices).
+- **Data owners don't trust a central party** with their raw records.
+- **Latency is a concern** and local inference or training is preferred.
+
+Each client's data never leaves the device or organization that owns it. The server receives only model updates, not the underlying samples.
+
+## A federated training round
+
+One training round in Flower follows this sequence:
+
+<Steps>
+  <Step title="ServerApp selects clients">
+    The `ServerApp` calls `configure_fit` on its strategy. The strategy uses the `Grid` object (or `ClientManager` in legacy mode) to sample a subset of connected `SuperNode`s. Each selected client receives the current global model parameters and a configuration dictionary.
+  </Step>
+  <Step title="Clients train locally">
+    Each selected `SuperNode` launches a `ClientApp`. The `ClientApp`'s `@app.train()` callback (or `NumPyClient.fit()`) runs local training on the device's own data for the configured number of epochs.
+  </Step>
+  <Step title="Clients send updates">
+    Each `ClientApp` returns the updated model parameters, the number of local training examples used, and any custom metrics (e.g., local loss). These are forwarded by the `SuperNode` back to the `SuperLink`.
+  </Step>
+  <Step title="Server aggregates">
+    The `ServerApp` calls `aggregate_fit` on its strategy. The default strategy (`FedAvg`) computes a weighted average of all client updates, weighted by the number of training examples each client reported.
+  </Step>
+  <Step title="Evaluation (optional)">
+    The strategy may optionally call `configure_evaluate` to select clients for a federated evaluation round, or invoke a server-side `evaluate_fn` for centralized evaluation against a held-out validation set.
+  </Step>
+  <Step title="Repeat">
+    Steps 1–5 repeat for the configured number of rounds (`num_server_rounds`). After the final round, the `ServerApp` returns the aggregated global model and a history of metrics.
+  </Step>
+</Steps>
+
+## Federated evaluation
+
+Model evaluation in federated learning follows the same pattern as training. Flower supports two complementary approaches:
+
+### Centralized evaluation (server-side)
+
+The server evaluates the global model against a centralized validation dataset. This is configured by passing an `evaluate_fn` to the strategy:
+
+```python
+def get_evaluate_fn(model):
+    """Return an evaluation function for server-side evaluation."""
+    (x_train, y_train), _ = tf.keras.datasets.cifar10.load_data()
+    x_val, y_val = x_train[45000:50000], y_train[45000:50000]
+
+    def evaluate(server_round, parameters, config):
+        model.set_weights(parameters)
+        loss, accuracy = model.evaluate(x_val, y_val)
+        return loss, {"accuracy": accuracy}
+
+    return evaluate
+
+strategy = FedAvg(evaluate_fn=get_evaluate_fn(model))
+```
+
+### Federated evaluation (client-side)
+
+Clients evaluate the global model on their own local test sets. This is implemented in the `ClientApp`'s evaluate callback:
+
+```python
+class FlowerClient(NumPyClient):
+    def evaluate(self, parameters, config):
+        """Evaluate parameters on the locally held test set."""
+        self.model.set_weights(parameters)
+        steps: int = config["val_steps"]
+        loss, accuracy = self.model.evaluate(self.x_test, self.y_test, 32, steps=steps)
+        return loss, len(self.x_test), {"accuracy": accuracy}
+```
+
+Federated evaluation is configured from the server strategy using these parameters:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `fraction_evaluate` | `float` | Fraction of clients selected for evaluation. Set to `0.0` to disable. |
+| `min_evaluate_clients` | `int` | Minimum number of clients selected for evaluation. |
+| `min_available_clients` | `int` | Minimum clients that must be connected before evaluation begins. |
+| `on_evaluate_config_fn` | `Callable` | Function returning a per-round config dict sent to clients. |
+
+```python
+strategy = FedAvg(
+    fraction_evaluate=0.2,
+    min_evaluate_clients=2,
+    min_available_clients=10,
+    on_evaluate_config_fn=lambda round: {"val_steps": 5 if round < 4 else 10},
+)
+```
+
+## FAQ
+
+<AccordionGroup>
+  <Accordion title="Why not just send data to a server?">
+    Sending raw data to a central server raises serious privacy, legal, and practical concerns. Many types of data—medical records, financial transactions, personal communications—are subject to regulations like GDPR or HIPAA that restrict or prohibit centralizing data across organizations or jurisdictions. Even where regulations permit it, data owners may be unwilling to share competitive or sensitive information. Federated learning sidesteps these barriers by keeping data local and only sharing aggregated model updates.
+  </Accordion>
+  <Accordion title="How is this different from distributed training?">
+    Classical distributed training (e.g., data parallelism across GPUs in a data center) assumes all workers have access to the same dataset, are co-located on a reliable high-bandwidth network, and are operated by the same entity. Federated learning makes none of these assumptions. Clients are typically heterogeneous devices or organizations with different data distributions (statistical heterogeneity), different compute capabilities (system heterogeneity), and no obligation to remain available throughout training (partial participation). Flower is designed specifically for this setting.
+  </Accordion>
+  <Accordion title="Does federated learning guarantee privacy?">
+    Federated learning is a data minimization technique—it reduces exposure of raw data—but it does not provide formal privacy guarantees on its own. Model updates can still leak information about training data through membership inference, gradient inversion, or property inference attacks. For stronger guarantees, Flower supports differential privacy (noise addition) and secure aggregation (cryptographic protocols that prevent the server from inspecting individual updates). See the [Privacy & Security](/concepts/privacy-security) page for details.
+  </Accordion>
+  <Accordion title="What happens if a client drops out mid-round?">
+    Flower strategies handle client failures gracefully. `FedAvg` accepts rounds with failures by default (`accept_failures=True`). If a client drops out, its update is simply absent from the `results` list passed to `aggregate_fit`. Strategies can inspect the `failures` argument to decide whether to proceed with aggregation or discard the round. `FaultTolerantFedAvg` provides additional fault-tolerance mechanisms.
+  </Accordion>
+  <Accordion title="How does the server know which clients are available?">
+    Each `SuperNode` connects to the `SuperLink` at startup and maintains a persistent connection. The `SuperLink` tracks all connected `SuperNode`s. When the `ServerApp` calls `configure_fit`, the `Grid` (or `ClientManager`) exposes the set of currently connected nodes, and the strategy samples from this set.
+  </Accordion>
+</AccordionGroup>
